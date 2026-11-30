@@ -166,7 +166,7 @@ def build_diagnostic_report(
         }
     elif package_status == "unpackaged":
         native_control = {
-            "status": "not_available_to_unpacked_process",
+            "status": "unpackaged_runtime_support_unverified",
             "api": "Windows.Devices.Radios",
             "requires_manifest_capability": "radios",
             "explanation": (
