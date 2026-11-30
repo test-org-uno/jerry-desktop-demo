@@ -170,9 +170,10 @@ def build_diagnostic_report(
             "api": "Windows.Devices.Radios",
             "requires_manifest_capability": "radios",
             "explanation": (
-                "The current process has no MSIX/AppX package identity. "
-                "Windows.Devices.Radios requires the 'radios' device capability "
-                "in an app package manifest; this process cannot declare that capability."
+                "The current process has no MSIX/AppX package identity. Microsoft documents "
+                "the 'radios' device capability for Windows.Devices.Radios. Whether this "
+                "unpackaged PySide6 process can use the API under its Windows runtime and "
+                "permission model has not been tested; do not assume support or impossibility."
             ),
         }
     elif package_status == "packaged":
@@ -219,7 +220,9 @@ def build_diagnostic_report(
         "native_radio_control": native_control,
         "important": (
             "A missing UI Automation control is not evidence that Bluetooth hardware "
-            "or its driver is absent. This diagnostic performs no radio state changes."
+            "or its driver is absent. This diagnostic performs no radio state changes. "
+            "Microsoft documents the 'radios' device capability for Windows.Devices.Radios; "
+            "unpackaged Python runtime compatibility requires a separate live probe."
         ),
     }
 
