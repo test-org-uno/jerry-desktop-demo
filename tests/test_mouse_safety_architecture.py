@@ -44,6 +44,11 @@ class TestMouseSafetyArchitecture(unittest.TestCase):
 
     def setUp(self):
         tool_dispatcher.reset_session_state()
+        self.cap_patcher = patch.object(WindowsActions, "_require_action_capability", return_value=None)
+        self.cap_patcher.start()
+
+    def tearDown(self):
+        self.cap_patcher.stop()
 
     def _valid_notepad_env(self, hwnd=30001, pid=4001, rect=(100, 100, 700, 600), pt_hwnd=None, fg_hwnd=None):
         """Returns a dict of helpers for mocking a clean Notepad target without protected apps."""
@@ -503,7 +508,7 @@ class TestMouseSafetyArchitecture(unittest.TestCase):
         allowing requested clicks; JerryAgent disables blind retries of failing clicks.
         """
         # Protected/unrequested click rejected
-        ok1, r1 = is_tool_call_aligned("click_element_or_coords", {"element_name": "Customizations"}, "Open Calculator and press 5")
+        ok1, r1 = is_tool_call_aligned("click_element_or_coords", {"element_name": "Customizations"}, "Open Calculator and click 5")
         self.assertFalse(ok1)
         self.assertIn("Customizations", r1)
 
@@ -511,7 +516,7 @@ class TestMouseSafetyArchitecture(unittest.TestCase):
         self.assertFalse(ok2)
 
         # Requested UI click allowed
-        ok3, r3 = is_tool_call_aligned("click_element_or_coords", {"element_name": "5"}, "Open Calculator and press 5")
+        ok3, r3 = is_tool_call_aligned("click_element_or_coords", {"element_name": "5"}, "Open Calculator and click 5")
         self.assertTrue(ok3, r3)
 
         # Agent orchestration must stop repeated failed/aborted mouse clicks without retrying

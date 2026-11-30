@@ -31,9 +31,11 @@ class TestP0LaunchAndInputTargeting(unittest.TestCase):
 
     def setUp(self):
         tool_dispatcher.reset_session_state()
+        self.cap_patcher = patch.object(WindowsActions, "_require_action_capability", return_value=None)
+        self.cap_patcher.start()
 
     def tearDown(self):
-        pass
+        self.cap_patcher.stop()
 
     @staticmethod
     def _mock_window_registry(windows):

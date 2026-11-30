@@ -17,6 +17,7 @@ from core.perception import perception
 from core.actions import actions
 from core.shell import shell
 from core.verifier import verifier
+from core.execution_capability import dispatcher_capability_scope, require_capability
 
 # The JSON schemas for tools provided to the LLM (compacted to optimize token consumption)
 TOOL_DEFINITIONS = [
@@ -880,9 +881,15 @@ class ToolDispatcher:
             }
         hwnd_int = hwnd_check["hwnd"]
 
+        # Get the consumed lease for capability scope
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease):
+            return {"success": False, "aborted": True, "verified": False, "error": "Missing execution lease for capability scope"}
+
         if elem_name:
             # Never fall through to raw coordinates if element lookup/invocation fails
-            res = actions.invoke_element_by_name(hwnd_int, elem_name)
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+                res = actions.invoke_element_by_name(hwnd_int, elem_name)
             ok = bool(res.get("success")) if isinstance(res, dict) else bool(res)
             err = res.get("error", "") if isinstance(res, dict) else ""
             method = res.get("method", "uia_invoke") if isinstance(res, dict) else "uia_invoke"
@@ -908,14 +915,15 @@ class ToolDispatcher:
             }
 
         if x is not None and y is not None:
-            res = actions.click_at(
-                int(x),
-                int(y),
-                button=button,
-                double_click=double_click,
-                target_hwnd=hwnd_int,
-                relative=relative
-            )
+            with dispatcher_capability_scope(lease, frozenset({"actions.mouse"})):
+                res = actions.click_at(
+                    int(x),
+                    int(y),
+                    button=button,
+                    double_click=double_click,
+                    target_hwnd=hwnd_int,
+                    relative=relative
+                )
             ok = bool(res.get("success")) if isinstance(res, dict) else False
             if ok:
                 sx = res.get("x", x)
@@ -1495,10 +1503,14 @@ class ToolDispatcher:
                 user32.keybd_event(0xAE, 0, 2, 0)
             res = {"success": True, "action": action, "message": "Dispatched volume-down media key"}
         elif setting in ("bluetooth", "wifi"):
+            lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+            if not isinstance(lease, _ExecutionLease):
+                return {"success": False, "aborted": True, "verified": False, "error": "Missing execution lease for capability scope"}
             uri = "ms-settings:bluetooth" if setting == "bluetooth" else "ms-settings:network-wifi"
             queries = ["bluetooth"] if setting == "bluetooth" else ["wi-fi", "wifi"]
             display_name = "Bluetooth" if setting == "bluetooth" else "Wi-Fi"
-            return cls._toggle_windows_setting(setting, display_name, uri, queries, action)
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+                return cls._toggle_windows_setting(setting, display_name, uri, queries, action)
         else:
             return {"success": False, "verified": False, "error": f"Unsupported setting: {setting}"}
 

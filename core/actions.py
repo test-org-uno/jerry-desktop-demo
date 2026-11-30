@@ -1523,6 +1523,11 @@ class WindowsActions:
         Re-verifies element existence, process ownership, foreground focus, and non-protected status
         before invoking patterns or falling back to coordinate click. Never retries after failed invocations.
         """
+        # Enforce internal execution capability for UIA pattern invocation
+        cap_err = cls._require_action_capability("actions.uia_invoke")
+        if cap_err:
+            return cap_err
+
         own = cls.verify_uia_element_ownership(ctrl, target_hwnd)
         if not own.get("valid"):
             return {"success": False, "aborted": True, "error": own["error"]}
@@ -1563,6 +1568,11 @@ class WindowsActions:
                 return {"success": False, "aborted": True, "method": "uia_invoke", "error": f"{action_desc} aborted: Invoke() failed: {e}"}
 
         # Fallback to coordinate click ONLY if neither TogglePattern nor InvokePattern is supported
+        # This also requires the mouse capability
+        cap_err = cls._require_action_capability("actions.mouse")
+        if cap_err:
+            return cap_err
+
         re_own = cls.verify_uia_element_ownership(ctrl, hwnd_int)
         if not re_own.get("valid"):
             return {"success": False, "aborted": True, "error": re_own["error"]}
@@ -1590,6 +1600,11 @@ class WindowsActions:
         Inspects state before toggling against an explicit verified target_hwnd,
         toggles once if needed, waits, and verifies new state without blind retries.
         """
+        # Enforce internal execution capability for UIA toggle operations
+        cap_err = cls._require_action_capability("actions.uia_invoke")
+        if cap_err:
+            return cap_err
+
         if threading.current_thread().name != "_InteractiveDesktopWorker":
             return run_on_interactive_desktop(cls.toggle_and_verify_control, ctrl, desired_state, target_hwnd=target_hwnd)
 
@@ -1664,6 +1679,11 @@ class WindowsActions:
         Finds and invokes or clicks an element strictly inside an explicit, verified,
         non-protected window_hwnd. Never falls back to desktop root or blind retries.
         """
+        # Enforce internal execution capability for UIA element invocation
+        cap_err = cls._require_action_capability("actions.uia_invoke")
+        if cap_err:
+            return cap_err
+
         if threading.current_thread().name != "_InteractiveDesktopWorker":
             return run_on_interactive_desktop(cls.invoke_element_by_name, window_hwnd, name, control_type, automation_id)
 

@@ -8,7 +8,7 @@ from unittest.mock import patch, MagicMock
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from core.shell import shell
-from core.actions import actions, run_on_interactive_desktop
+from core.actions import actions, run_on_interactive_desktop, WindowsActions
 from core.perception import perception
 from core.tools import tool_dispatcher
 from core.verifier import verifier, resolve_system_path
@@ -23,6 +23,17 @@ class TestGUIAutomationArchitecture(unittest.TestCase):
     5. Closed-loop verification
     6. Safe recovery protocol
     """
+
+    def setUp(self):
+        tool_dispatcher.reset_session_state()
+        self.cap_patcher = patch.object(WindowsActions, "_require_action_capability", return_value=None)
+        self.cap_patcher.start()
+        self.shell_cap_patcher = patch("core.execution_capability.require_capability", return_value=MagicMock(authorized=True, reason="test bypass", origin="test_bypass", is_readonly_only=False))
+        self.shell_cap_patcher.start()
+
+    def tearDown(self):
+        self.cap_patcher.stop()
+        self.shell_cap_patcher.stop()
 
     def test_desktop_aware_launch_structure(self):
         """Verifies that shell.launch_app targets WinSta0\\Default and returns structured metadata."""
@@ -83,11 +94,15 @@ class TestGUIAutomationArchitecture(unittest.TestCase):
         with patch.object(win32gui, "IsWindow", return_value=True), \
              patch("core.actions.is_forbidden_input_target", return_value=False), \
              patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
-             patch.object(WindowsActions, "type_text", return_value={"success": True, "aborted": False, "typed_chars": 9}):
-            res = actions.deliver_text_input("test text", press_enter_after=False, target_hwnd=fake_hwnd)
-            self.assertTrue(res["success"])
-            self.assertIn(res["method"], ("send_input", "uia_value_pattern"))
-            self.assertEqual(res["typed_length"], 9)
+             patch.object(WindowsActions, "type_text", return_value={"success": True, "aborted": False, "typed_chars": 9}), \
+             patch.object(WindowsActions, "_is_same_window_tree", return_value=True), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=fake_hwnd), \
+             patch("win32process.GetWindowThreadProcessId", return_value=(1, 1)):
+            with patch("core.tools.tool_dispatcher.get_active_target_info", return_value={"hwnd": fake_hwnd, "pid": 1}):
+                res = actions.deliver_text_input("test text", press_enter_after=False, target_hwnd=fake_hwnd)
+                self.assertTrue(res["success"])
+                self.assertIn(res["method"], ("send_input", "uia_value_pattern"))
+                self.assertEqual(res["typed_length"], 9)
 
     def test_newline_normalization(self):
         """Verifies that newlines in text typing are properly handled."""
@@ -97,10 +112,14 @@ class TestGUIAutomationArchitecture(unittest.TestCase):
         with patch.object(win32gui, "IsWindow", return_value=True), \
              patch("core.actions.is_forbidden_input_target", return_value=False), \
              patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
-             patch.object(WindowsActions, "type_text", return_value={"success": True, "aborted": False, "typed_chars": len(multiline_text)}):
-            res = actions.deliver_text_input(multiline_text, target_hwnd=fake_hwnd)
-            self.assertTrue(res["success"])
-            self.assertEqual(res["typed_length"], len(multiline_text))
+             patch.object(WindowsActions, "type_text", return_value={"success": True, "aborted": False, "typed_chars": len(multiline_text)}), \
+             patch.object(WindowsActions, "_is_same_window_tree", return_value=True), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=fake_hwnd), \
+             patch("win32process.GetWindowThreadProcessId", return_value=(1, 1)):
+            with patch("core.tools.tool_dispatcher.get_active_target_info", return_value={"hwnd": fake_hwnd, "pid": 1}):
+                res = actions.deliver_text_input(multiline_text, target_hwnd=fake_hwnd)
+                self.assertTrue(res["success"])
+                self.assertEqual(res["typed_length"], len(multiline_text))
 
     def test_closed_loop_verification_file(self):
         """Verifies ActionVerifier.verify_file checks disk existence, size, and line content exactly."""
@@ -111,7 +130,7 @@ class TestGUIAutomationArchitecture(unittest.TestCase):
         try:
             v_ok = verifier.verify_file(str(test_file), expected_content=expected_content)
             self.assertTrue(v_ok["verified"])
-            self.assertIn("Verified at", v_ok["evidence"])
+            self.assertIn("Verified exact content", v_ok["evidence"])
 
             # Test mismatch detection
             v_mismatch = verifier.verify_file(str(test_file), expected_content="Wrong Content")
@@ -136,14 +155,19 @@ class TestGUIAutomationArchitecture(unittest.TestCase):
         fake_hwnd = 12345
         tool_dispatcher.set_active_target(fake_hwnd, "notepad")
         with patch.object(win32gui, "IsWindow", return_value=True), \
+             patch.object(win32gui, "GetWindowText", return_value="Untitled - Notepad"), \
              patch("core.actions.is_forbidden_input_target", return_value=False), \
              patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
-             patch.object(WindowsActions, "type_text", return_value={"success": True, "aborted": False, "typed_chars": len("Jerry Architecture Unit Test")}):
-            res = tool_dispatcher.execute("type_text", {"text": "Jerry Architecture Unit Test"})
-            self.assertIsInstance(res, dict)
-            self.assertIn("method", res)
-            self.assertIn("typed_length", res)
-            self.assertEqual(res["typed_length"], len("Jerry Architecture Unit Test"))
+             patch.object(WindowsActions, "type_text", return_value={"success": True, "aborted": False, "typed_chars": len("Jerry Architecture Unit Test")}), \
+             patch.object(WindowsActions, "_is_same_window_tree", return_value=True), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=fake_hwnd), \
+             patch("win32process.GetWindowThreadProcessId", return_value=(1, 1)), \
+             patch("core.tools.tool_dispatcher.get_active_target_info", return_value={"hwnd": fake_hwnd, "pid": 1, "process_name": "notepad.exe"}):
+                res = tool_dispatcher.execute("type_text", {"text": "Jerry Architecture Unit Test"}, user_prompt="Type 'Jerry Architecture Unit Test' into Notepad")
+                self.assertIsInstance(res, dict)
+                self.assertIn("method", res)
+                self.assertIn("typed_length", res)
+                self.assertEqual(res["typed_length"], len("Jerry Architecture Unit Test"))
 
 if __name__ == "__main__":
     unittest.main()
