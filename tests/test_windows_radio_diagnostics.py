@@ -78,7 +78,7 @@ class TestWindowsRadioDiagnostics(unittest.TestCase):
 
         self.assertEqual(
             report["native_radio_control"]["status"],
-            "not_available_to_unpacked_process",
+            "unpackaged_runtime_support_unverified",
         )
         self.assertEqual(
             report["native_radio_control"]["requires_manifest_capability"],
