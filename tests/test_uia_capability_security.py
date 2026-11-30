@@ -455,7 +455,7 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         self.assertFalse(require_capability("actions.keyboard").authorized)
 
     def test_bluetooth_and_wifi_dispatcher_grant_uia_and_mouse_capabilities(self):
-        """18. Bluetooth and Wi-Fi via ToolDispatcher.execute grant uia_invoke and mouse, keep keyboard unauthorized, and clear after dispatch."""
+        """18. Bluetooth and Wi-Fi via ToolDispatcher.execute exercise real _invoke_uia_control coordinate fallback with uia_invoke and mouse, keep keyboard unauthorized, and clear after dispatch."""
         cases = [
             ("bluetooth", "Turn on Bluetooth"),
             ("wifi", "Turn on Wi-Fi"),
@@ -463,25 +463,53 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
 
         for setting, prompt in cases:
             with self.subTest(setting=setting):
+                mock_ctrl = MagicMock()
+                mock_ctrl.Exists.return_value = True
+                mock_ctrl.GetTogglePattern.return_value = None
+                mock_ctrl.GetInvokePattern.return_value = None
+                mock_ctrl.IsEnabled = True
+
+                mock_rect = MagicMock()
+                mock_rect.left = 10
+                mock_rect.top = 20
+                mock_rect.width.return_value = 20
+                mock_rect.height.return_value = 10
+                type(mock_ctrl).BoundingRectangle = property(lambda self, r=mock_rect: r)
+
                 observed_caps = {}
 
-                def _fake_toggle_and_verify(ctrl, desired_state="on", target_hwnd=None):
+                def _fake_click_at(x, y, target_hwnd=None, **kwargs):
                     observed_caps["uia_invoke"] = require_capability("actions.uia_invoke").authorized
                     observed_caps["mouse"] = require_capability("actions.mouse").authorized
                     observed_caps["keyboard"] = require_capability("actions.keyboard").authorized
                     return {
                         "success": True,
-                        "verified": True,
-                        "method": "uia_toggle",
-                        "desired_state": desired_state,
+                        "x": x,
+                        "y": y,
                         "hwnd": target_hwnd,
+                        "method": "verified_mouse_click",
+                    }
+
+                def _fake_toggle_and_verify(ctrl, desired_state="on", target_hwnd=None):
+                    invoke_res = actions._invoke_uia_control(
+                        ctrl,
+                        target_hwnd,
+                        action_desc=f"Toggle {setting}",
+                    )
+                    return {
+                        **invoke_res,
+                        "verified": bool(invoke_res.get("success")),
+                        "desired_state": desired_state,
                     }
 
                 with patch("core.tools.shell.launch_app", return_value={"success": True}), \
                      patch("core.tools.time.sleep", return_value=None), \
                      patch.object(ToolDispatcher, "_find_settings_window_hwnd", return_value=456), \
                      patch("core.tools.actions.activate_and_focus_window", return_value={"success": True}), \
-                     patch("core.tools.actions.find_element", return_value=MagicMock()), \
+                     patch("core.tools.actions.find_element", return_value=mock_ctrl), \
+                     patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 456}), \
+                     patch.object(WindowsActions, "_validate_foreground_ownership", return_value={"valid": True}), \
+                     patch.object(WindowsActions, "click_at", side_effect=_fake_click_at) as mock_click, \
                      patch("core.tools.actions.toggle_and_verify_control", side_effect=_fake_toggle_and_verify) as mock_toggle, \
                      patch("core.tools.actions.close_window", return_value={"success": True}), \
                      patch("core.tools.verifier.verify_system_setting", return_value={"verified": True, "target": setting, "evidence": "mocked"}):
@@ -495,7 +523,8 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
                 self.assertTrue(res.get("success"), f"{setting} dispatch should succeed: {res}")
                 self.assertTrue(res.get("verified"))
                 self.assertTrue(res.get("authorization", {}).get("authorized"))
-                mock_toggle.assert_called_once()
+                mock_toggle.assert_called_once_with(mock_ctrl, desired_state="on", target_hwnd=456)
+                mock_click.assert_called_once_with(20, 25, target_hwnd=456)
                 self.assertEqual(observed_caps, {"uia_invoke": True, "mouse": True, "keyboard": False})
                 self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
                 self.assertFalse(require_capability("actions.uia_invoke").authorized)
