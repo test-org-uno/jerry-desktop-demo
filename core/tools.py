@@ -1644,14 +1644,18 @@ class ToolDispatcher:
             },
         }
 
-    @classmethod
-    def _tool_set_timezone(cls, args: Dict[str, Any]) -> Dict[str, Any]:
-        lease_err = cls._require_execution_lease("set_timezone", args)
-        if lease_err:
-            return lease_err
-        tz_id = str(args.get("timezone_id") or "").strip()
-        if not tz_id or not re.match(r"^[A-Za-z0-9 _+\-()]{1,80}$", tz_id):
-            return {"success": False, "verified": False, "error": f"Invalid timezone ID '{tz_id}'"}
+    @staticmethod
+    def _run_tzutil_set(tz_id: str) -> Optional[Dict[str, Any]]:
+        """Executes mutating `tzutil.exe /s` only when `actions.timezone_config` capability is active."""
+        cap = require_capability("actions.timezone_config")
+        if not cap.authorized:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "rejected_by_intent_guard": True,
+                "error": cap.reason,
+            }
         try:
             proc = subprocess.run(
                 ["tzutil.exe", "/s", tz_id],
@@ -1678,6 +1682,30 @@ class ToolDispatcher:
                 }
         except Exception as e:
             return {"success": False, "verified": False, "error": str(e)}
+        return None
+
+    @classmethod
+    def _tool_set_timezone(cls, args: Dict[str, Any]) -> Dict[str, Any]:
+        lease_err = cls._require_execution_lease("set_timezone", args)
+        if lease_err:
+            return lease_err
+        tz_id = str(args.get("timezone_id") or "").strip()
+        if not tz_id or not re.match(r"^[A-Za-z0-9 _+\-()]{1,80}$", tz_id):
+            return {"success": False, "verified": False, "error": f"Invalid timezone ID '{tz_id}'"}
+
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "error": "Missing or invalid execution lease for capability scope",
+            }
+
+        with dispatcher_capability_scope(lease, frozenset({"actions.timezone_config"})):
+            exec_err = cls._run_tzutil_set(tz_id)
+        if exec_err:
+            return exec_err
 
         v = verifier.verify_timezone(tz_id)
         v_ok = bool(v.get("verified"))

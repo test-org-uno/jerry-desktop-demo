@@ -1184,6 +1184,143 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
             {"power_config": False, "keyboard": False, "mouse": False, "uia_invoke": False, "clipboard": False},
         )
 
+    def test_direct_tzutil_helper_without_capability_rejected_before_subprocess(self):
+        """27. Direct invocation of _run_tzutil_set without actions.timezone_config fails closed before subprocess.run."""
+        with patch("core.tools.subprocess.run") as mock_run:
+            res = ToolDispatcher._run_tzutil_set("UTC")
+            self.assertIsInstance(res, dict)
+            self.assertFalse(res.get("success"))
+            self.assertTrue(res.get("aborted"))
+            self.assertFalse(res.get("verified"))
+            self.assertTrue(res.get("rejected_by_intent_guard"))
+            self.assertIn("missing internal capability", res.get("error", "").lower())
+            self.assertIn("actions.timezone_config", res.get("error", "").lower())
+            mock_run.assert_not_called()
+
+            # Unrelated capability (actions.power_config) must not authorize timezone changes
+            lease = self._mint_and_consume_real_lease(
+                "set_power_timeout",
+                {"setting": "monitor_timeout_ac", "minutes": 5},
+                "Set monitor timeout to 5 minutes on AC",
+            )
+            try:
+                with dispatcher_capability_scope(lease, frozenset({"actions.power_config"})):
+                    res_wrong_cap = ToolDispatcher._run_tzutil_set("UTC")
+                    self.assertIsInstance(res_wrong_cap, dict)
+                    self.assertFalse(res_wrong_cap.get("success"))
+                    self.assertTrue(res_wrong_cap.get("aborted"))
+                    self.assertIn("actions.timezone_config", res_wrong_cap.get("error", "").lower())
+                    mock_run.assert_not_called()
+            finally:
+                ToolDispatcher._clear_active_lease()
+
+            # Direct handler call without active lease also fails closed before subprocess.run
+            res_direct = tool_dispatcher._tool_set_timezone({"timezone_id": "UTC"})
+            self.assertFalse(res_direct.get("success"))
+            self.assertTrue(res_direct.get("rejected_by_intent_guard"))
+            mock_run.assert_not_called()
+
+    def test_set_timezone_dispatcher_grants_only_timezone_config_and_verifies_outside_scope(self):
+        """28. Real ToolDispatcher.execute('set_timezone') grants only actions.timezone_config during tzutil, verifies outside scope, and clears afterward."""
+        run_calls = []
+        run_caps = []
+        verify_calls = []
+        verify_caps = []
+
+        def _cap_snapshot():
+            return {
+                "timezone_config": require_capability("actions.timezone_config").authorized,
+                "power_config": require_capability("actions.power_config").authorized,
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                "clipboard": require_capability("actions.clipboard").authorized,
+            }
+
+        def _fake_subprocess_run(argv, **kwargs):
+            run_calls.append((argv, kwargs))
+            run_caps.append(_cap_snapshot())
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        def _fake_verify_timezone(tz_id):
+            verify_calls.append(tz_id)
+            verify_caps.append(_cap_snapshot())
+            return {
+                "verified": True,
+                "target": f"Timezone '{tz_id}'",
+                "evidence": f"Timezone readback={tz_id}",
+                "details": {"timezone_id": tz_id},
+            }
+
+        with patch("core.tools.subprocess.run", side_effect=_fake_subprocess_run) as mock_run, \
+             patch("core.tools.verifier.verify_timezone", side_effect=_fake_verify_timezone) as mock_verify:
+
+            # Missing/unauthorized authorization cannot run tzutil.exe
+            res_missing = tool_dispatcher.execute("set_timezone", {"timezone_id": "UTC"})
+            self.assertFalse(res_missing.get("success"))
+            self.assertTrue(res_missing.get("rejected_by_intent_guard"))
+
+            res_unauth = tool_dispatcher.execute(
+                "set_timezone",
+                {"timezone_id": "UTC"},
+                user_prompt="What is my current timezone?",
+            )
+            self.assertFalse(res_unauth.get("success"))
+            self.assertTrue(res_unauth.get("rejected_by_intent_guard"))
+            mock_run.assert_not_called()
+
+            # Authorized execution
+            res = tool_dispatcher.execute(
+                "set_timezone",
+                {"timezone_id": "UTC"},
+                user_prompt="Set timezone to UTC",
+            )
+
+        self.assertTrue(res.get("success"), f"set_timezone should succeed: {res}")
+        self.assertTrue(res.get("verified"))
+        self.assertEqual(res.get("timezone_id"), "UTC")
+        self.assertTrue(res.get("verification", {}).get("end_state_verified"))
+        self.assertTrue(res.get("authorization", {}).get("authorized"))
+        mock_run.assert_called_once()
+        self.assertEqual(run_calls[0][0], ["tzutil.exe", "/s", "UTC"])
+        self.assertFalse(run_calls[0][1].get("shell", True))
+        self.assertEqual(run_calls[0][1].get("timeout"), 10)
+        self.assertEqual(
+            run_caps,
+            [{
+                "timezone_config": True,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            }],
+        )
+        mock_verify.assert_called_once_with("UTC")
+        self.assertEqual(
+            verify_caps,
+            [{
+                "timezone_config": False,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            }],
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertEqual(
+            _cap_snapshot(),
+            {
+                "timezone_config": False,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
