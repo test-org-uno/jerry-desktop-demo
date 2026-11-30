@@ -366,6 +366,94 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
         self.assertFalse(require_capability("actions.uia_invoke").authorized)
 
+    def test_uia_capability_without_mouse_rejects_coordinate_fallback(self):
+        """16. UIA capability without mouse capability rejects coordinate fallback and never calls click_at."""
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            {"element_name": "Submit", "hwnd": 123},
+            "Click Submit",
+        )
+
+        mock_ctrl = MagicMock()
+        mock_ctrl.Exists.return_value = True
+        mock_ctrl.GetTogglePattern.return_value = None
+        mock_ctrl.GetInvokePattern.return_value = None
+        mock_ctrl.IsEnabled = True
+
+        mock_rect = MagicMock()
+        mock_rect.left = 0
+        mock_rect.top = 0
+        mock_rect.width.return_value = 10
+        mock_rect.height.return_value = 10
+        type(mock_ctrl).BoundingRectangle = property(lambda self: mock_rect)
+
+        try:
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+                self.assertTrue(require_capability("actions.uia_invoke").authorized)
+                self.assertFalse(require_capability("actions.mouse").authorized)
+                self.assertFalse(require_capability("actions.keyboard").authorized)
+
+                with patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
+                     patch.object(WindowsActions, "_validate_foreground_ownership", return_value={"valid": True}), \
+                     patch.object(WindowsActions, "click_at") as mock_click:
+
+                    res = actions._invoke_uia_control(mock_ctrl, 123, action_desc="Test Fallback Without Mouse")
+
+                    self.assertFalse(res.get("success"))
+                    self.assertTrue(res.get("aborted"))
+                    self.assertIn("missing internal capability", res.get("error", "").lower())
+                    self.assertIn("actions.mouse", res.get("error", "").lower())
+                    mock_click.assert_not_called()
+        finally:
+            ToolDispatcher._clear_active_lease()
+
+    def test_element_click_dispatcher_grants_uia_and_mouse_for_guarded_fallback(self):
+        """17. Element click via ToolDispatcher grants uia_invoke and mouse for guarded fallback, while unrelated capabilities stay unauthorized."""
+        mock_ctrl = MagicMock()
+        mock_ctrl.Exists.return_value = True
+        mock_ctrl.GetTogglePattern.return_value = None
+        mock_ctrl.GetInvokePattern.return_value = None
+        mock_ctrl.IsEnabled = True
+
+        mock_rect = MagicMock()
+        mock_rect.left = 0
+        mock_rect.top = 0
+        mock_rect.width.return_value = 10
+        mock_rect.height.return_value = 10
+        type(mock_ctrl).BoundingRectangle = property(lambda self: mock_rect)
+
+        observed_caps = {}
+
+        def _fake_click_at(x, y, target_hwnd=None, **kwargs):
+            observed_caps["uia_invoke"] = require_capability("actions.uia_invoke").authorized
+            observed_caps["mouse"] = require_capability("actions.mouse").authorized
+            observed_caps["keyboard"] = require_capability("actions.keyboard").authorized
+            return {"success": True, "x": x, "y": y, "method": "verified_mouse_click"}
+
+        with patch("core.tools.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch("core.actions.user32.IsIconic", return_value=0), \
+             patch.object(WindowsActions, "find_element", return_value=mock_ctrl), \
+             patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
+             patch.object(WindowsActions, "_validate_foreground_ownership", return_value={"valid": True}), \
+             patch.object(WindowsActions, "click_at", side_effect=_fake_click_at) as mock_click:
+
+            res = tool_dispatcher.execute(
+                "click_element_or_coords",
+                {"element_name": "Submit", "hwnd": 123},
+                user_prompt="Click Submit",
+            )
+
+        self.assertTrue(res.get("success"), f"Element click fallback through dispatcher should succeed: {res}")
+        self.assertTrue(res.get("verified"))
+        self.assertEqual(res.get("method"), "verified_mouse_click")
+        mock_click.assert_called_once_with(5, 5, target_hwnd=123)
+        self.assertEqual(observed_caps, {"uia_invoke": True, "mouse": True, "keyboard": False})
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+        self.assertFalse(require_capability("actions.mouse").authorized)
+        self.assertFalse(require_capability("actions.keyboard").authorized)
+
 
 if __name__ == "__main__":
     unittest.main()

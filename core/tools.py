@@ -888,7 +888,7 @@ class ToolDispatcher:
 
         if elem_name:
             # Never fall through to raw coordinates if element lookup/invocation fails
-            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke", "actions.mouse"})):
                 res = actions.invoke_element_by_name(hwnd_int, elem_name)
             ok = bool(res.get("success")) if isinstance(res, dict) else bool(res)
             err = res.get("error", "") if isinstance(res, dict) else ""
