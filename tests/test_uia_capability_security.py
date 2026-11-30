@@ -454,6 +454,54 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         self.assertFalse(require_capability("actions.mouse").authorized)
         self.assertFalse(require_capability("actions.keyboard").authorized)
 
+    def test_bluetooth_and_wifi_dispatcher_grant_uia_and_mouse_capabilities(self):
+        """18. Bluetooth and Wi-Fi via ToolDispatcher.execute grant uia_invoke and mouse, keep keyboard unauthorized, and clear after dispatch."""
+        cases = [
+            ("bluetooth", "Turn on Bluetooth"),
+            ("wifi", "Turn on Wi-Fi"),
+        ]
+
+        for setting, prompt in cases:
+            with self.subTest(setting=setting):
+                observed_caps = {}
+
+                def _fake_toggle_and_verify(ctrl, desired_state="on", target_hwnd=None):
+                    observed_caps["uia_invoke"] = require_capability("actions.uia_invoke").authorized
+                    observed_caps["mouse"] = require_capability("actions.mouse").authorized
+                    observed_caps["keyboard"] = require_capability("actions.keyboard").authorized
+                    return {
+                        "success": True,
+                        "verified": True,
+                        "method": "uia_toggle",
+                        "desired_state": desired_state,
+                        "hwnd": target_hwnd,
+                    }
+
+                with patch("core.tools.shell.launch_app", return_value={"success": True}), \
+                     patch("core.tools.time.sleep", return_value=None), \
+                     patch.object(ToolDispatcher, "_find_settings_window_hwnd", return_value=456), \
+                     patch("core.tools.actions.activate_and_focus_window", return_value={"success": True}), \
+                     patch("core.tools.actions.find_element", return_value=MagicMock()), \
+                     patch("core.tools.actions.toggle_and_verify_control", side_effect=_fake_toggle_and_verify) as mock_toggle, \
+                     patch("core.tools.actions.close_window", return_value={"success": True}), \
+                     patch("core.tools.verifier.verify_system_setting", return_value={"verified": True, "target": setting, "evidence": "mocked"}):
+
+                    res = tool_dispatcher.execute(
+                        "control_system_setting",
+                        {"setting": setting, "action": "on"},
+                        user_prompt=prompt,
+                    )
+
+                self.assertTrue(res.get("success"), f"{setting} dispatch should succeed: {res}")
+                self.assertTrue(res.get("verified"))
+                self.assertTrue(res.get("authorization", {}).get("authorized"))
+                mock_toggle.assert_called_once()
+                self.assertEqual(observed_caps, {"uia_invoke": True, "mouse": True, "keyboard": False})
+                self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+                self.assertFalse(require_capability("actions.uia_invoke").authorized)
+                self.assertFalse(require_capability("actions.mouse").authorized)
+                self.assertFalse(require_capability("actions.keyboard").authorized)
+
 
 if __name__ == "__main__":
     unittest.main()

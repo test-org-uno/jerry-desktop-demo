@@ -1509,7 +1509,7 @@ class ToolDispatcher:
             uri = "ms-settings:bluetooth" if setting == "bluetooth" else "ms-settings:network-wifi"
             queries = ["bluetooth"] if setting == "bluetooth" else ["wi-fi", "wifi"]
             display_name = "Bluetooth" if setting == "bluetooth" else "Wi-Fi"
-            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke", "actions.mouse"})):
                 return cls._toggle_windows_setting(setting, display_name, uri, queries, action)
         else:
             return {"success": False, "verified": False, "error": f"Unsupported setting: {setting}"}
