@@ -1829,32 +1829,48 @@ class ToolDispatcher:
             return lease_err
         action_type = args.get("action", "get")
         text = args.get("text", "")
-        try:
-            win32clipboard.OpenClipboard()
-            if action_type == "get":
-                data = ""
-                if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
-                    data = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
-                win32clipboard.CloseClipboard()
-                res = {"success": True, "clipboard_text": data}
-            elif action_type == "set":
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
-                win32clipboard.CloseClipboard()
-                res = {"success": True, "message": "Copied to clipboard"}
-            else:
-                return {"success": False, "error": f"Unknown action {action_type}"}
-            v = verifier.verify_clipboard(action_type, text)
-            res["verified"] = v["verified"]
-            res["verification_target"] = v["target"]
-            res["evidence"] = v["evidence"]
-            return res
-        except Exception as e:
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "error": "Missing or invalid execution lease for capability scope",
+            }
+        if action_type not in ("get", "set"):
+            return {"success": False, "error": f"Unknown action {action_type}"}
+
+        with dispatcher_capability_scope(lease, frozenset({"actions.clipboard"})):
+            clipboard_opened = False
             try:
-                win32clipboard.CloseClipboard()
-            except Exception:
-                pass
-            return {"success": False, "verified": False, "error": str(e)}
+                win32clipboard.OpenClipboard()
+                clipboard_opened = True
+                if action_type == "get":
+                    data = ""
+                    if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
+                        data = win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT)
+                    win32clipboard.CloseClipboard()
+                    clipboard_opened = False
+                    res = {"success": True, "clipboard_text": data}
+                else:
+                    win32clipboard.EmptyClipboard()
+                    win32clipboard.SetClipboardText(text, win32clipboard.CF_UNICODETEXT)
+                    win32clipboard.CloseClipboard()
+                    clipboard_opened = False
+                    res = {"success": True, "message": "Copied to clipboard"}
+                v = verifier.verify_clipboard(action_type, text)
+                res["verified"] = v["verified"]
+                res["verification_target"] = v["target"]
+                res["evidence"] = v["evidence"]
+                return res
+            except Exception as e:
+                return {"success": False, "verified": False, "error": str(e)}
+            finally:
+                if clipboard_opened:
+                    try:
+                        win32clipboard.CloseClipboard()
+                    except Exception:
+                        pass
 
     @classmethod
     def _tool_create_directory(cls, args: Dict[str, Any]) -> Dict[str, Any]:

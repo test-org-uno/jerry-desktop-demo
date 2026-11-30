@@ -927,6 +927,147 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         self.assertFalse(require_capability("actions.mouse").authorized)
         self.assertFalse(require_capability("actions.uia_invoke").authorized)
 
+    def test_clipboard_action_dispatcher_grants_only_clipboard_and_closes_safely(self):
+        """24. clipboard_action get/set via ToolDispatcher.execute grant only actions.clipboard, reject unauthorized calls, close clipboard on all paths, and clear after dispatch."""
+        import win32clipboard
+
+        clip_state = {"text": "secret-notes", "open": False, "fail_on_set": False}
+        observed_caps = []
+
+        def _record_cap(op_name):
+            observed_caps.append((
+                op_name,
+                {
+                    "clipboard": require_capability("actions.clipboard").authorized,
+                    "keyboard": require_capability("actions.keyboard").authorized,
+                    "mouse": require_capability("actions.mouse").authorized,
+                    "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                },
+            ))
+
+        def _open_clipboard():
+            _record_cap("OpenClipboard")
+            clip_state["open"] = True
+
+        def _close_clipboard():
+            _record_cap("CloseClipboard")
+            clip_state["open"] = False
+
+        def _is_format_available(fmt):
+            _record_cap("IsClipboardFormatAvailable")
+            return fmt == win32clipboard.CF_UNICODETEXT
+
+        def _get_clipboard_data(fmt):
+            _record_cap("GetClipboardData")
+            return clip_state["text"]
+
+        def _empty_clipboard():
+            _record_cap("EmptyClipboard")
+            clip_state["text"] = ""
+
+        def _set_clipboard_text(val, fmt):
+            _record_cap("SetClipboardText")
+            if clip_state["fail_on_set"]:
+                raise RuntimeError("clipboard write failed")
+            clip_state["text"] = val
+
+        with patch.object(win32clipboard, "OpenClipboard", side_effect=_open_clipboard) as mock_open, \
+             patch.object(win32clipboard, "CloseClipboard", side_effect=_close_clipboard) as mock_close, \
+             patch.object(win32clipboard, "IsClipboardFormatAvailable", side_effect=_is_format_available), \
+             patch.object(win32clipboard, "GetClipboardData", side_effect=_get_clipboard_data), \
+             patch.object(win32clipboard, "EmptyClipboard", side_effect=_empty_clipboard), \
+             patch.object(win32clipboard, "SetClipboardText", side_effect=_set_clipboard_text):
+
+            # 1. Missing or unauthorized authorization cannot access the clipboard
+            res_missing = tool_dispatcher.execute("clipboard_action", {"action": "get"})
+            self.assertFalse(res_missing.get("success"))
+            self.assertTrue(res_missing.get("rejected_by_intent_guard"))
+
+            res_unauth_set = tool_dispatcher.execute(
+                "clipboard_action",
+                {"action": "set", "text": "pwned"},
+                user_prompt="Read my clipboard",
+            )
+            self.assertFalse(res_unauth_set.get("success"))
+            self.assertTrue(res_unauth_set.get("rejected_by_intent_guard"))
+
+            res_direct = tool_dispatcher._tool_clipboard_action({"action": "get"})
+            self.assertFalse(res_direct.get("success"))
+            self.assertTrue(res_direct.get("rejected_by_intent_guard"))
+
+            mock_open.assert_not_called()
+            self.assertEqual(clip_state["text"], "secret-notes")
+            self.assertFalse(clip_state["open"])
+
+            # 2. Authorized get via ToolDispatcher.execute
+            observed_caps.clear()
+            res_get = tool_dispatcher.execute(
+                "clipboard_action",
+                {"action": "get"},
+                user_prompt="Read my clipboard",
+            )
+            self.assertTrue(res_get.get("success"), f"Clipboard get should succeed: {res_get}")
+            self.assertTrue(res_get.get("verified"))
+            self.assertEqual(res_get.get("clipboard_text"), "secret-notes")
+            self.assertTrue(res_get.get("authorization", {}).get("authorized"))
+            self.assertFalse(clip_state["open"])
+            self.assertEqual(mock_open.call_count, 2)  # operation + verify_clipboard readback
+            self.assertEqual(mock_close.call_count, 2)
+            self.assertTrue(
+                all(
+                    caps == {"clipboard": True, "keyboard": False, "mouse": False, "uia_invoke": False}
+                    for _, caps in observed_caps
+                ),
+                f"Unexpected capabilities during clipboard get: {observed_caps}",
+            )
+            self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+            self.assertFalse(require_capability("actions.clipboard").authorized)
+            self.assertFalse(require_capability("actions.keyboard").authorized)
+            self.assertFalse(require_capability("actions.mouse").authorized)
+            self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
+            # 3. Authorized set via ToolDispatcher.execute
+            observed_caps.clear()
+            res_set = tool_dispatcher.execute(
+                "clipboard_action",
+                {"action": "set", "text": "hello clip"},
+                user_prompt='Copy "hello clip" to clipboard',
+            )
+            self.assertTrue(res_set.get("success"), f"Clipboard set should succeed: {res_set}")
+            self.assertTrue(res_set.get("verified"))
+            self.assertEqual(clip_state["text"], "hello clip")
+            self.assertFalse(clip_state["open"])
+            self.assertTrue(res_set.get("authorization", {}).get("authorized"))
+            self.assertEqual(mock_open.call_count, 4)
+            self.assertEqual(mock_close.call_count, 4)
+            self.assertTrue(
+                all(
+                    caps == {"clipboard": True, "keyboard": False, "mouse": False, "uia_invoke": False}
+                    for _, caps in observed_caps
+                ),
+                f"Unexpected capabilities during clipboard set: {observed_caps}",
+            )
+            self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+            self.assertFalse(require_capability("actions.clipboard").authorized)
+            self.assertFalse(require_capability("actions.keyboard").authorized)
+            self.assertFalse(require_capability("actions.mouse").authorized)
+            self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
+            # 4. Failure path still closes clipboard and clears capability/lease
+            clip_state["fail_on_set"] = True
+            res_err = tool_dispatcher.execute(
+                "clipboard_action",
+                {"action": "set", "text": "fail clip"},
+                user_prompt='Copy "fail clip" to clipboard',
+            )
+            self.assertFalse(res_err.get("success"))
+            self.assertFalse(res_err.get("verified"))
+            self.assertIn("clipboard write failed", res_err.get("error", ""))
+            self.assertFalse(clip_state["open"])
+            self.assertEqual(mock_close.call_count, 5)
+            self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+            self.assertFalse(require_capability("actions.clipboard").authorized)
+
 
 if __name__ == "__main__":
     unittest.main()
