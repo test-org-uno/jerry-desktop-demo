@@ -33,7 +33,22 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         # We do NOT patch _require_action_capability - we test the REAL capability checks
 
     def tearDown(self):
-        pass
+        ToolDispatcher._clear_active_lease()
+
+    def _mint_and_consume_real_lease(self, tool_name: str, arguments: dict, user_prompt: str):
+        """Authorizes, mints, and consumes a genuine ToolDispatcher execution lease without test bypass."""
+        from core.plan_scope_authorizer import plan_scope_authorizer
+
+        auth_decision = plan_scope_authorizer.authorize_tool_call(
+            tool_name=tool_name,
+            arguments=arguments,
+            user_prompt=user_prompt,
+        )
+        self.assertTrue(auth_decision.authorized, f"Authorization failed unexpectedly: {auth_decision.reason}")
+        lease = ToolDispatcher._mint_execution_lease(auth_decision, tool_name, arguments)
+        err = ToolDispatcher._require_execution_lease(tool_name, arguments)
+        self.assertIsNone(err, f"Lease consumption failed unexpectedly: {err}")
+        return lease
 
     def test_direct_invoke_uia_control_without_capability_rejected(self):
         """1. Direct UIA invocation without capability is rejected."""
@@ -97,52 +112,21 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
 
     def test_authorized_dispatcher_call_with_capability_works(self):
         """6. A correctly authorized dispatcher call can invoke a UIA control."""
-        from core.plan_scope_authorizer import AuthorizationDecision
-
-        # Create a mock authorized decision
-        auth_decision = AuthorizationDecision(
-            authorized=True,
-            reason="Test authorization",
-            tool_name="click_element_or_coords",
-            invocation_id="test_inv_123",
-            authorization_source="user_prompt",
-            authority_source="user_prompt",
-            authority_prompt_hash="test_hash",
-            argument_constraints={"element_name": "Submit", "hwnd": 123},
-            provenance={"decision_origin": "plan_scope_authorizer", "invocation_id": "test_inv_123", "args_digest": "test"}
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            {"element_name": "Submit", "hwnd": 123},
+            "Click Submit",
         )
-
-        # Mock the lease minting and consumption
-        mock_lease = MagicMock()
-        mock_lease.invocation_id = "test_inv_123"
-        mock_lease.tool_name = "click_element_or_coords"
-        mock_lease.consumed = True
-        mock_lease.decision = auth_decision
-
-        # Need to properly mock the internal state
-        # Since we can't easily inject a real lease, we'll test the capability scope directly
-        with patch.object(ToolDispatcher, '_auth_state', MagicMock(active_lease=mock_lease)):
-            # This would require the full dispatcher flow
-            pass
-
-        # Instead, test the dispatcher_capability_scope directly with a valid lease
-        mock_lease = MagicMock()
-        mock_lease.invocation_id = "test_inv_123"
-        mock_lease.tool_name = "click_element_or_coords"
-        mock_lease.consumed = True
-        mock_lease.decision = auth_decision
-
-        # Test that dispatcher_capability_scope works with a valid consumed lease
         try:
-            with dispatcher_capability_scope(mock_lease, frozenset({"actions.uia_invoke"})) as grant:
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})) as grant:
                 self.assertEqual(grant.tool_name, "click_element_or_coords")
                 self.assertIn("actions.uia_invoke", grant.allowed_ops)
 
                 # Now require_capability should succeed
                 cap = require_capability("actions.uia_invoke")
                 self.assertTrue(cap.authorized, f"Capability should be authorized within scope: {cap.reason}")
-        except PermissionError as e:
-            self.fail(f"dispatcher_capability_scope should work with valid consumed lease: {e}")
+        finally:
+            ToolDispatcher._clear_active_lease()
 
     def test_missing_lease_capability_scope_rejected(self):
         """7. Missing or invalid lease causes dispatcher_capability_scope to reject."""
@@ -159,66 +143,54 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
 
     def test_reused_lease_rejected(self):
         """8. Reused capability lease is rejected."""
-        from core.plan_scope_authorizer import AuthorizationDecision
-
-        auth_decision = AuthorizationDecision(
-            authorized=True,
-            reason="Test",
-            tool_name="click_element_or_coords",
-            invocation_id="test_inv_123",
-            authorization_source="user_prompt",
-            authority_source="user_prompt",
-            authority_prompt_hash="test_hash",
-            argument_constraints={},
-            provenance={}
+        args = {"element_name": "Submit", "hwnd": 123}
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            args,
+            "Click Submit",
         )
 
-        mock_lease = MagicMock()
-        mock_lease.invocation_id = "test_inv_123"
-        mock_lease.tool_name = "click_element_or_coords"
-        mock_lease.consumed = True
-        mock_lease.decision = auth_decision
+        try:
+            # First use within the active dispatcher scope - should work
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+                pass
 
-        # First use - should work
-        with dispatcher_capability_scope(mock_lease, frozenset({"actions.uia_invoke"})):
-            pass
+            # Re-consuming the same active lease or re-minting its decision is rejected
+            replay_res = ToolDispatcher._require_execution_lease("click_element_or_coords", args)
+            self.assertIsNotNone(replay_res)
+            self.assertFalse(replay_res.get("success", True))
+            self.assertIn("replay", replay_res.get("error", "").lower())
 
-        # Second use - should fail (the grant is already consumed/removed from stack)
-        # But dispatcher_capability_scope creates a new grant each time
-        # The real replay protection is in ToolDispatcher._record_consumed_invocation
-        pass
+            with self.assertRaises(PermissionError):
+                ToolDispatcher._mint_execution_lease(lease.decision, "click_element_or_coords", args)
+        finally:
+            ToolDispatcher._clear_active_lease()
+
+        # Stale lease after dispatcher clears active_lease is rejected by dispatcher_capability_scope
+        with self.assertRaises(PermissionError):
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+                pass
 
     def test_mismatched_tool_capability_rejected(self):
         """9. Capability for wrong tool operation is rejected."""
-        from core.plan_scope_authorizer import AuthorizationDecision
-
-        auth_decision = AuthorizationDecision(
-            authorized=True,
-            reason="Test",
-            tool_name="click_element_or_coords",
-            invocation_id="test_inv_123",
-            authorization_source="user_prompt",
-            authority_source="user_prompt",
-            authority_prompt_hash="test_hash",
-            argument_constraints={},
-            provenance={}
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            {"element_name": "Submit", "hwnd": 123},
+            "Click Submit",
         )
 
-        mock_lease = MagicMock()
-        mock_lease.invocation_id = "test_inv_123"
-        mock_lease.tool_name = "click_element_or_coords"
-        mock_lease.consumed = True
-        mock_lease.decision = auth_decision
+        try:
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke"})):
+                # Should work for uia_invoke
+                cap = require_capability("actions.uia_invoke")
+                self.assertTrue(cap.authorized)
 
-        with dispatcher_capability_scope(mock_lease, frozenset({"actions.uia_invoke"})):
-            # Should work for uia_invoke
-            cap = require_capability("actions.uia_invoke")
-            self.assertTrue(cap.authorized)
-
-            # Should fail for keyboard (not granted)
-            cap = require_capability("actions.keyboard")
-            self.assertFalse(cap.authorized)
-            self.assertIn("missing internal capability", cap.reason)
+                # Should fail for keyboard (not granted)
+                cap = require_capability("actions.keyboard")
+                self.assertFalse(cap.authorized)
+                self.assertIn("missing internal capability", cap.reason)
+        finally:
+            ToolDispatcher._clear_active_lease()
 
     def test_coordinate_fallback_requires_mouse_capability(self):
         """10. Coordinate fallback in _invoke_uia_control requires uia_invoke capability first (mouse check only reached if uia_invoke passes)."""
@@ -248,25 +220,11 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
 
     def test_with_mouse_capability_fallback_works(self):
         """11. With mouse capability, coordinate fallback can proceed (if ownership valid)."""
-        from core.plan_scope_authorizer import AuthorizationDecision
-
-        auth_decision = AuthorizationDecision(
-            authorized=True,
-            reason="Test",
-            tool_name="click_element_or_coords",
-            invocation_id="test_inv_123",
-            authorization_source="user_prompt",
-            authority_source="user_prompt",
-            authority_prompt_hash="test_hash",
-            argument_constraints={},
-            provenance={}
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            {"element_name": "Submit", "hwnd": 123},
+            "Click Submit",
         )
-
-        mock_lease = MagicMock()
-        mock_lease.invocation_id = "test_inv_123"
-        mock_lease.tool_name = "click_element_or_coords"
-        mock_lease.consumed = True
-        mock_lease.decision = auth_decision
 
         mock_ctrl = MagicMock()
         mock_ctrl.Exists.return_value = True
@@ -281,15 +239,18 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         mock_rect.height.return_value = 10
         type(mock_ctrl).BoundingRectangle = property(lambda self: mock_rect)
 
-        with dispatcher_capability_scope(mock_lease, frozenset({"actions.uia_invoke", "actions.mouse"})):
-            with patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
-                 patch.object(WindowsActions, "_validate_foreground_ownership", return_value={"valid": True}), \
-                 patch.object(WindowsActions, "click_at", return_value={"success": True, "x": 5, "y": 5, "method": "verified_mouse_click"}) as mock_click:
+        try:
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke", "actions.mouse"})):
+                with patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
+                     patch.object(WindowsActions, "_validate_foreground_ownership", return_value={"valid": True}), \
+                     patch.object(WindowsActions, "click_at", return_value={"success": True, "x": 5, "y": 5, "method": "verified_mouse_click"}) as mock_click:
 
-                res = actions._invoke_uia_control(mock_ctrl, 123, action_desc="Test Fallback")
+                    actions._invoke_uia_control(mock_ctrl, 123, action_desc="Test Fallback")
 
-                # Should proceed to click_at
-                mock_click.assert_called_once_with(5, 5, target_hwnd=123)
+                    # Should proceed to click_at
+                    mock_click.assert_called_once_with(5, 5, target_hwnd=123)
+        finally:
+            ToolDispatcher._clear_active_lease()
 
     def test_test_bypass_allows_capability_outside_model_turn(self):
         """12. test_bypass_scope allows capability checks to pass outside model turns."""
@@ -314,6 +275,96 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
             self.assertIn("test_bypass_scope is prohibited during model-driven execution", str(e))
         finally:
             exit_model_turn()
+
+    def test_fabricated_or_magicmock_lease_rejected(self):
+        """14. A fabricated or MagicMock lease is rejected by dispatcher_capability_scope."""
+        from core.plan_scope_authorizer import plan_scope_authorizer
+        from core.tools import _ExecutionLease
+
+        auth_decision = plan_scope_authorizer.authorize_tool_call(
+            tool_name="click_element_or_coords",
+            arguments={"element_name": "Submit", "hwnd": 123},
+            user_prompt="Click Submit",
+        )
+        self.assertTrue(auth_decision.authorized)
+
+        # 1. Duck-typed MagicMock with consumed=True and real authorized decision
+        mock_lease = MagicMock()
+        mock_lease.invocation_id = auth_decision.invocation_id
+        mock_lease.tool_name = "click_element_or_coords"
+        mock_lease.authority_prompt_hash = auth_decision.authority_prompt_hash
+        mock_lease.consumed = True
+        mock_lease.decision = auth_decision
+
+        with self.assertRaises(PermissionError):
+            with dispatcher_capability_scope(mock_lease, frozenset({"actions.uia_invoke"})):
+                pass
+
+        # 2. MagicMock(spec=_ExecutionLease) with matching attributes
+        spec_mock_lease = MagicMock(spec=_ExecutionLease)
+        spec_mock_lease.invocation_id = auth_decision.invocation_id
+        spec_mock_lease.tool_name = "click_element_or_coords"
+        spec_mock_lease.authority_prompt_hash = auth_decision.authority_prompt_hash
+        spec_mock_lease.consumed = True
+        spec_mock_lease.decision = auth_decision
+
+        with self.assertRaises(PermissionError):
+            with dispatcher_capability_scope(spec_mock_lease, frozenset({"actions.uia_invoke"})):
+                pass
+
+        # 3. Manually constructed _ExecutionLease not issued/consumed by ToolDispatcher
+        fabricated_lease = _ExecutionLease(
+            invocation_id=auth_decision.invocation_id,
+            tool_name="click_element_or_coords",
+            args_digest=ToolDispatcher._compute_args_digest("click_element_or_coords", {"element_name": "Submit", "hwnd": 123}),
+            authority_prompt_hash=auth_decision.authority_prompt_hash,
+            decision=auth_decision,
+            consumed=True,
+        )
+        with self.assertRaises(PermissionError):
+            with dispatcher_capability_scope(fabricated_lease, frozenset({"actions.uia_invoke"})):
+                pass
+
+        # Even if placed on _auth_state directly without ToolDispatcher consumption, it is rejected
+        ToolDispatcher._auth_state.active_lease = fabricated_lease
+        try:
+            with self.assertRaises(PermissionError):
+                with dispatcher_capability_scope(fabricated_lease, frozenset({"actions.uia_invoke"})):
+                    pass
+        finally:
+            ToolDispatcher._clear_active_lease()
+
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
+    def test_genuine_active_dispatcher_lease_accepted(self):
+        """15. A genuine active dispatcher lease issued by ToolDispatcher.execute is accepted."""
+        mock_ctrl = MagicMock()
+        mock_inv = MagicMock()
+        mock_ctrl.GetTogglePattern.return_value = None
+        mock_ctrl.GetInvokePattern.return_value = mock_inv
+        mock_ctrl.IsEnabled = True
+
+        with patch("core.tools.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch("core.actions.user32.IsIconic", return_value=0), \
+             patch.object(WindowsActions, "find_element", return_value=mock_ctrl), \
+             patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
+             patch.object(WindowsActions, "_validate_foreground_ownership", return_value={"valid": True}):
+
+            res = tool_dispatcher.execute(
+                "click_element_or_coords",
+                {"element_name": "Submit", "hwnd": 123},
+                user_prompt="Click Submit",
+            )
+
+        self.assertTrue(res.get("success"), f"Genuine dispatcher execution should succeed: {res}")
+        self.assertTrue(res.get("verified"))
+        self.assertTrue(res.get("authorization", {}).get("authorized"))
+        mock_inv.Invoke.assert_called_once()
+        # Active lease must be cleared after dispatch, leaving no lingering capability
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
 
 
 if __name__ == "__main__":

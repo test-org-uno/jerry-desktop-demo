@@ -10,6 +10,7 @@ import hmac
 import hashlib
 import secrets
 import threading
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, FrozenSet, List, Optional, Tuple
@@ -128,18 +129,59 @@ def dispatcher_capability_scope(
     Grants narrow execution capabilities strictly backed by an already-verified,
     consumed ToolDispatcher _ExecutionLease on the current thread.
     """
+    from core.tools import ToolDispatcher, _ExecutionLease
+    from core.plan_scope_authorizer import AuthorizationDecision
+
+    if type(lease) is not _ExecutionLease:
+        raise PermissionError(
+            "Cannot mint internal execution capability without a genuine ToolDispatcher _ExecutionLease"
+        )
+
+    active_lease = getattr(ToolDispatcher._auth_state, "active_lease", None)
+    if active_lease is not lease:
+        raise PermissionError(
+            "Cannot mint internal execution capability: lease is not the active ToolDispatcher execution lease"
+        )
+
     inv_id = str(getattr(lease, "invocation_id", "") or "").strip()
     tool_name = str(getattr(lease, "tool_name", "") or "").strip()
     dec = getattr(lease, "decision", None)
     if (
-        not lease
-        or not getattr(lease, "consumed", False)
+        not getattr(lease, "consumed", False)
         or not inv_id
         or not tool_name
-        or not dec
+        or not isinstance(dec, AuthorizationDecision)
         or not getattr(dec, "authorized", False)
+        or getattr(dec, "tool_name", "") != tool_name
+        or getattr(dec, "invocation_id", "") != inv_id
     ):
         raise PermissionError("Cannot mint internal execution capability without a valid consumed dispatcher lease")
+
+    with ToolDispatcher._lease_lock:
+        is_consumed_recorded = inv_id in ToolDispatcher._consumed_invocation_ids
+    if not is_consumed_recorded:
+        raise PermissionError(
+            "Cannot mint internal execution capability: lease invocation_id was not consumed by ToolDispatcher"
+        )
+
+    if getattr(dec, "authorization_source", "") == "bypass":
+        if ToolDispatcher.is_in_model_turn() or not ToolDispatcher.is_in_test_bypass_scope():
+            raise PermissionError(
+                "Cannot mint internal execution capability from bypass lease outside explicit test harness"
+            )
+    else:
+        prov = getattr(dec, "provenance", None)
+        if (
+            getattr(dec, "authority_source", "") != "user_prompt"
+            or not getattr(dec, "authority_prompt_hash", "")
+            or getattr(lease, "authority_prompt_hash", "") != getattr(dec, "authority_prompt_hash", "")
+            or not isinstance(prov, Mapping)
+            or prov.get("decision_origin") != "plan_scope_authorizer"
+            or prov.get("invocation_id") != inv_id
+        ):
+            raise PermissionError(
+                "Cannot mint internal execution capability: lease authorization provenance check failed"
+            )
 
     origin = "test_bypass" if getattr(dec, "authorization_source", "") == "bypass" else "dispatcher_lease"
     grant = _make_grant(
