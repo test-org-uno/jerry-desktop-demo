@@ -1552,28 +1552,21 @@ class ToolDispatcher:
         }
         return res
 
-    @classmethod
-    def _tool_set_power_timeout(cls, args: Dict[str, Any]) -> Dict[str, Any]:
-        lease_err = cls._require_execution_lease("set_power_timeout", args)
-        if lease_err:
-            return lease_err
-        setting = str(args.get("setting") or "").strip().lower()
-        raw_minutes = args.get("minutes")
-        setting_map = {
-            "monitor_timeout_ac": ("monitor-timeout-ac", "monitor_ac"),
-            "monitor_timeout_dc": ("monitor-timeout-dc", "monitor_dc"),
-            "standby_timeout_ac": ("standby-timeout-ac", "standby_ac"),
-            "standby_timeout_dc": ("standby-timeout-dc", "standby_dc"),
-        }
-        if setting not in setting_map:
-            return {"success": False, "verified": False, "error": f"Unsupported power timeout setting '{setting}'"}
-        if isinstance(raw_minutes, bool) or not isinstance(raw_minutes, int) or raw_minutes < 0 or raw_minutes > 1440:
-            return {"success": False, "verified": False, "error": f"Invalid timeout minutes '{raw_minutes}' (expected integer 0..1440)"}
-
-        cli_flag, verif_kw = setting_map[setting]
+    @staticmethod
+    def _run_powercfg_change(cli_flag: str, minutes: int, setting: str) -> Optional[Dict[str, Any]]:
+        """Executes mutating `powercfg.exe /change` only when `actions.power_config` capability is active."""
+        cap = require_capability("actions.power_config")
+        if not cap.authorized:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "rejected_by_intent_guard": True,
+                "error": cap.reason,
+            }
         try:
             proc = subprocess.run(
-                ["powercfg.exe", "/change", cli_flag, str(raw_minutes)],
+                ["powercfg.exe", "/change", cli_flag, str(minutes)],
                 shell=False,
                 capture_output=True,
                 text=True,
@@ -1597,6 +1590,40 @@ class ToolDispatcher:
                 }
         except Exception as e:
             return {"success": False, "verified": False, "error": str(e)}
+        return None
+
+    @classmethod
+    def _tool_set_power_timeout(cls, args: Dict[str, Any]) -> Dict[str, Any]:
+        lease_err = cls._require_execution_lease("set_power_timeout", args)
+        if lease_err:
+            return lease_err
+        setting = str(args.get("setting") or "").strip().lower()
+        raw_minutes = args.get("minutes")
+        setting_map = {
+            "monitor_timeout_ac": ("monitor-timeout-ac", "monitor_ac"),
+            "monitor_timeout_dc": ("monitor-timeout-dc", "monitor_dc"),
+            "standby_timeout_ac": ("standby-timeout-ac", "standby_ac"),
+            "standby_timeout_dc": ("standby-timeout-dc", "standby_dc"),
+        }
+        if setting not in setting_map:
+            return {"success": False, "verified": False, "error": f"Unsupported power timeout setting '{setting}'"}
+        if isinstance(raw_minutes, bool) or not isinstance(raw_minutes, int) or raw_minutes < 0 or raw_minutes > 1440:
+            return {"success": False, "verified": False, "error": f"Invalid timeout minutes '{raw_minutes}' (expected integer 0..1440)"}
+
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "error": "Missing or invalid execution lease for capability scope",
+            }
+
+        cli_flag, verif_kw = setting_map[setting]
+        with dispatcher_capability_scope(lease, frozenset({"actions.power_config"})):
+            exec_err = cls._run_powercfg_change(cli_flag, raw_minutes, setting)
+        if exec_err:
+            return exec_err
 
         v = verifier.verify_power_timeouts(**{verif_kw: raw_minutes * 60})
         v_ok = bool(v.get("verified"))

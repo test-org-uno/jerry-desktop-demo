@@ -1068,6 +1068,122 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
             self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
             self.assertFalse(require_capability("actions.clipboard").authorized)
 
+    def test_direct_powercfg_helper_without_capability_rejected_before_subprocess(self):
+        """25. Direct invocation of _run_powercfg_change without actions.power_config fails closed before subprocess.run."""
+        with patch("core.tools.subprocess.run") as mock_run:
+            res = ToolDispatcher._run_powercfg_change("monitor-timeout-ac", 5, "monitor_timeout_ac")
+            self.assertIsInstance(res, dict)
+            self.assertFalse(res.get("success"))
+            self.assertTrue(res.get("aborted"))
+            self.assertFalse(res.get("verified"))
+            self.assertTrue(res.get("rejected_by_intent_guard"))
+            self.assertIn("missing internal capability", res.get("error", "").lower())
+            self.assertIn("actions.power_config", res.get("error", "").lower())
+            mock_run.assert_not_called()
+
+            # Even with an unrelated capability (actions.keyboard), _run_powercfg_change must fail closed
+            lease = self._mint_and_consume_real_lease(
+                "press_hotkey",
+                {"keys": ["ctrl", "s"], "hwnd": 123},
+                "Press Ctrl+S",
+            )
+            try:
+                with dispatcher_capability_scope(lease, frozenset({"actions.keyboard"})):
+                    res_wrong_cap = ToolDispatcher._run_powercfg_change("monitor-timeout-ac", 5, "monitor_timeout_ac")
+                    self.assertIsInstance(res_wrong_cap, dict)
+                    self.assertFalse(res_wrong_cap.get("success"))
+                    self.assertTrue(res_wrong_cap.get("aborted"))
+                    self.assertIn("actions.power_config", res_wrong_cap.get("error", "").lower())
+                    mock_run.assert_not_called()
+            finally:
+                ToolDispatcher._clear_active_lease()
+
+            # Direct handler call without active lease also fails closed before subprocess.run
+            res_direct = tool_dispatcher._tool_set_power_timeout({"setting": "monitor_timeout_ac", "minutes": 5})
+            self.assertFalse(res_direct.get("success"))
+            self.assertTrue(res_direct.get("rejected_by_intent_guard"))
+            mock_run.assert_not_called()
+
+    def test_set_power_timeout_dispatcher_grants_only_power_config_and_verifies_outside_scope(self):
+        """26. Real ToolDispatcher.execute('set_power_timeout') grants only actions.power_config during powercfg, verifies outside scope, and clears afterward."""
+        run_calls = []
+        run_caps = []
+        verify_calls = []
+        verify_caps = []
+
+        def _cap_snapshot():
+            return {
+                "power_config": require_capability("actions.power_config").authorized,
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                "clipboard": require_capability("actions.clipboard").authorized,
+            }
+
+        def _fake_subprocess_run(argv, **kwargs):
+            run_calls.append((argv, kwargs))
+            run_caps.append(_cap_snapshot())
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        def _fake_verify_power(**kwargs):
+            verify_calls.append(kwargs)
+            verify_caps.append(_cap_snapshot())
+            return {
+                "verified": True,
+                "target": "Power Timeouts",
+                "evidence": "AC monitor=300s",
+                "details": {"monitor_ac": 300},
+            }
+
+        with patch("core.tools.subprocess.run", side_effect=_fake_subprocess_run) as mock_run, \
+             patch("core.tools.verifier.verify_power_timeouts", side_effect=_fake_verify_power) as mock_verify:
+
+            # Missing/unauthorized authorization cannot run powercfg
+            res_missing = tool_dispatcher.execute("set_power_timeout", {"setting": "monitor_timeout_ac", "minutes": 5})
+            self.assertFalse(res_missing.get("success"))
+            self.assertTrue(res_missing.get("rejected_by_intent_guard"))
+
+            res_unauth = tool_dispatcher.execute(
+                "set_power_timeout",
+                {"setting": "monitor_timeout_ac", "minutes": 5},
+                user_prompt="What is my screen timeout?",
+            )
+            self.assertFalse(res_unauth.get("success"))
+            self.assertTrue(res_unauth.get("rejected_by_intent_guard"))
+            mock_run.assert_not_called()
+
+            # Authorized execution
+            res = tool_dispatcher.execute(
+                "set_power_timeout",
+                {"setting": "monitor_timeout_ac", "minutes": 5},
+                user_prompt="Set monitor timeout to 5 minutes on AC",
+            )
+
+        self.assertTrue(res.get("success"), f"set_power_timeout should succeed: {res}")
+        self.assertTrue(res.get("verified"))
+        self.assertEqual(res.get("setting"), "monitor_timeout_ac")
+        self.assertEqual(res.get("minutes"), 5)
+        self.assertTrue(res.get("verification", {}).get("end_state_verified"))
+        self.assertTrue(res.get("authorization", {}).get("authorized"))
+        mock_run.assert_called_once()
+        self.assertEqual(run_calls[0][0], ["powercfg.exe", "/change", "monitor-timeout-ac", "5"])
+        self.assertFalse(run_calls[0][1].get("shell", True))
+        self.assertEqual(run_calls[0][1].get("timeout"), 10)
+        self.assertEqual(
+            run_caps,
+            [{"power_config": True, "keyboard": False, "mouse": False, "uia_invoke": False, "clipboard": False}],
+        )
+        mock_verify.assert_called_once_with(monitor_ac=300)
+        self.assertEqual(
+            verify_caps,
+            [{"power_config": False, "keyboard": False, "mouse": False, "uia_invoke": False, "clipboard": False}],
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertEqual(
+            _cap_snapshot(),
+            {"power_config": False, "keyboard": False, "mouse": False, "uia_invoke": False, "clipboard": False},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
