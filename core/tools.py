@@ -1226,7 +1226,19 @@ class ToolDispatcher:
                 },
             }
         timeout = args.get("timeout", 30)
-        res = shell.run_powershell(cmd, timeout=timeout)
+
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "error": "Missing or invalid execution lease for capability scope",
+            }
+
+        with dispatcher_capability_scope(lease, frozenset({"shell.run_powershell"})):
+            res = shell.run_powershell(cmd, timeout=timeout)
+
         v = verifier.verify_powershell_command(cmd, res)
         verification_payload = dict(v) if isinstance(v, dict) else {}
         v_verified = bool(verification_payload.get("verified", False))
