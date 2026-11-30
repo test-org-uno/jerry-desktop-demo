@@ -1725,6 +1725,40 @@ class ToolDispatcher:
             },
         }
 
+    @staticmethod
+    def _run_service_command(argv: List[str], op: str, service_name: str) -> Optional[Dict[str, Any]]:
+        """Executes mutating `sc.exe` commands only when `actions.service_management` capability is active."""
+        cap = require_capability("actions.service_management")
+        if not cap.authorized:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "rejected_by_intent_guard": True,
+                "error": cap.reason,
+            }
+        try:
+            proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=10)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"sc.exe exited {proc.returncode}").strip()
+                return {
+                    "success": False,
+                    "verified": False,
+                    "error": err,
+                    "verification_target": f"Service '{service_name}'",
+                    "evidence": err,
+                    "verification": {
+                        "verified": False,
+                        "type": "command_failed",
+                        "end_state_verified": False,
+                        "target": f"Service '{service_name}'",
+                        "evidence": err,
+                    },
+                }
+        except Exception as e:
+            return {"success": False, "verified": False, "error": str(e)}
+        return None
+
     @classmethod
     def _tool_manage_service(cls, args: Dict[str, Any]) -> Dict[str, Any]:
         lease_err = cls._require_execution_lease("manage_service", args)
@@ -1751,26 +1785,19 @@ class ToolDispatcher:
         else:
             return {"success": False, "verified": False, "error": f"Unsupported service operation '{op}'"}
 
-        try:
-            proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=10)
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or f"sc.exe exited {proc.returncode}").strip()
-                return {
-                    "success": False,
-                    "verified": False,
-                    "error": err,
-                    "verification_target": f"Service '{svc}'",
-                    "evidence": err,
-                    "verification": {
-                        "verified": False,
-                        "type": "command_failed",
-                        "end_state_verified": False,
-                        "target": f"Service '{svc}'",
-                        "evidence": err,
-                    },
-                }
-        except Exception as e:
-            return {"success": False, "verified": False, "error": str(e)}
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "error": "Missing or invalid execution lease for capability scope",
+            }
+
+        with dispatcher_capability_scope(lease, frozenset({"actions.service_management"})):
+            exec_err = cls._run_service_command(argv, op, svc)
+        if exec_err:
+            return exec_err
 
         v = verifier.verify_service(svc, op, expected_startup_type=startup_type if op == "set_startup_type" else None)
         v_ok = bool(v.get("verified"))

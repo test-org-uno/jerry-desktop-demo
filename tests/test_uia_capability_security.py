@@ -1321,6 +1321,240 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
             },
         )
 
+    def test_direct_sc_helper_without_capability_rejected_before_subprocess(self):
+        """29. Direct invocation of _run_service_command without actions.service_management fails closed before subprocess.run."""
+        with patch("core.tools.subprocess.run") as mock_run:
+            res = ToolDispatcher._run_service_command(["sc.exe", "start", "TestSvc"], "start", "TestSvc")
+            self.assertIsInstance(res, dict)
+            self.assertFalse(res.get("success"))
+            self.assertTrue(res.get("aborted"))
+            self.assertFalse(res.get("verified"))
+            self.assertTrue(res.get("rejected_by_intent_guard"))
+            self.assertIn("missing internal capability", res.get("error", "").lower())
+            self.assertIn("actions.service_management", res.get("error", "").lower())
+            mock_run.assert_not_called()
+
+            # Even with an unrelated capability (actions.power_config), _run_service_command must fail closed
+            lease = self._mint_and_consume_real_lease(
+                "set_power_timeout",
+                {"setting": "monitor_timeout_ac", "minutes": 5},
+                "Set monitor timeout to 5 minutes on AC",
+            )
+            try:
+                with dispatcher_capability_scope(lease, frozenset({"actions.power_config"})):
+                    res_wrong_cap = ToolDispatcher._run_service_command(["sc.exe", "start", "TestSvc"], "start", "TestSvc")
+                    self.assertIsInstance(res_wrong_cap, dict)
+                    self.assertFalse(res_wrong_cap.get("success"))
+                    self.assertTrue(res_wrong_cap.get("aborted"))
+                    self.assertIn("actions.service_management", res_wrong_cap.get("error", "").lower())
+                    mock_run.assert_not_called()
+            finally:
+                ToolDispatcher._clear_active_lease()
+
+            # Direct handler call without active lease also fails closed before subprocess.run
+            res_direct = tool_dispatcher._tool_manage_service({"service_name": "TestSvc", "operation": "start"})
+            self.assertFalse(res_direct.get("success"))
+            self.assertTrue(res_direct.get("rejected_by_intent_guard"))
+            mock_run.assert_not_called()
+
+    def test_manage_service_dispatcher_grants_only_service_management_and_verifies_outside_scope(self):
+        """30. Real ToolDispatcher.execute('manage_service') grants only actions.service_management during sc.exe, verifies outside scope, and clears afterward."""
+        run_calls = []
+        run_caps = []
+        verify_calls = []
+        verify_caps = []
+
+        def _cap_snapshot():
+            return {
+                "service_management": require_capability("actions.service_management").authorized,
+                "power_config": require_capability("actions.power_config").authorized,
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                "clipboard": require_capability("actions.clipboard").authorized,
+            }
+
+        def _fake_subprocess_run(argv, **kwargs):
+            run_calls.append((argv, kwargs))
+            run_caps.append(_cap_snapshot())
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        def _fake_verify_service(svc, op, expected_startup_type=None):
+            verify_calls.append((svc, op, expected_startup_type))
+            verify_caps.append(_cap_snapshot())
+            return {
+                "verified": True,
+                "target": f"Service '{svc}'",
+                "evidence": f"Service {svc} {op} verified",
+                "details": {"service_name": svc, "operation": op},
+            }
+
+        with patch("core.tools.subprocess.run", side_effect=_fake_subprocess_run) as mock_run, \
+             patch("core.tools.verifier.verify_service", side_effect=_fake_verify_service) as mock_verify:
+
+            # Missing/unauthorized authorization cannot run sc.exe
+            res_missing = tool_dispatcher.execute("manage_service", {"service_name": "TestSvc", "operation": "start"})
+            self.assertFalse(res_missing.get("success"))
+            self.assertTrue(res_missing.get("rejected_by_intent_guard"))
+
+            res_unauth = tool_dispatcher.execute(
+                "manage_service",
+                {"service_name": "TestSvc", "operation": "start"},
+                user_prompt="What is the status of TestSvc?",
+            )
+            self.assertFalse(res_unauth.get("success"))
+            self.assertTrue(res_unauth.get("rejected_by_intent_guard"))
+            mock_run.assert_not_called()
+
+            # Authorized execution - start
+            res = tool_dispatcher.execute(
+                "manage_service",
+                {"service_name": "TestSvc", "operation": "start"},
+                user_prompt="Start TestSvc",
+            )
+
+        self.assertTrue(res.get("success"), f"manage_service start should succeed: {res}")
+        self.assertTrue(res.get("verified"))
+        self.assertEqual(res.get("service_name"), "TestSvc")
+        self.assertEqual(res.get("operation"), "start")
+        self.assertTrue(res.get("verification", {}).get("end_state_verified"))
+        self.assertTrue(res.get("authorization", {}).get("authorized"))
+        mock_run.assert_called_once()
+        self.assertEqual(run_calls[0][0], ["sc.exe", "start", "TestSvc"])
+        self.assertFalse(run_calls[0][1].get("shell", True))
+        self.assertEqual(run_calls[0][1].get("timeout"), 10)
+        self.assertEqual(
+            run_caps,
+            [{
+                "service_management": True,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            }],
+        )
+        mock_verify.assert_called_once_with("TestSvc", "start", expected_startup_type=None)
+        self.assertEqual(
+            verify_caps,
+            [{
+                "service_management": False,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            }],
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertEqual(
+            _cap_snapshot(),
+            {
+                "service_management": False,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            },
+        )
+
+    def test_manage_service_set_startup_type_dispatcher_grants_only_service_management(self):
+        """31. Real ToolDispatcher.execute('manage_service' with set_startup_type) grants only actions.service_management during sc.exe config, verifies outside scope."""
+        run_calls = []
+        run_caps = []
+        verify_calls = []
+        verify_caps = []
+
+        def _cap_snapshot():
+            return {
+                "service_management": require_capability("actions.service_management").authorized,
+                "power_config": require_capability("actions.power_config").authorized,
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                "clipboard": require_capability("actions.clipboard").authorized,
+            }
+
+        def _fake_subprocess_run(argv, **kwargs):
+            run_calls.append((argv, kwargs))
+            run_caps.append(_cap_snapshot())
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        def _fake_verify_service(svc, op, expected_startup_type=None):
+            verify_calls.append((svc, op, expected_startup_type))
+            verify_caps.append(_cap_snapshot())
+            return {
+                "verified": True,
+                "target": f"Service '{svc}'",
+                "evidence": f"Service {svc} startup type set to {expected_startup_type}",
+                "details": {"service_name": svc, "operation": op, "startup_type": expected_startup_type},
+            }
+
+        with patch("core.tools.subprocess.run", side_effect=_fake_subprocess_run) as mock_run, \
+             patch("core.tools.verifier.verify_service", side_effect=_fake_verify_service) as mock_verify:
+
+            # Authorized execution - set_startup_type Automatic
+            res = tool_dispatcher.execute(
+                "manage_service",
+                {"service_name": "TestSvc", "operation": "set_startup_type", "startup_type": "Automatic"},
+                user_prompt="Set TestSvc startup type to Automatic",
+            )
+
+        self.assertTrue(res.get("success"), f"manage_service set_startup_type should succeed: {res}")
+        self.assertTrue(res.get("verified"))
+        self.assertEqual(res.get("service_name"), "TestSvc")
+        self.assertEqual(res.get("operation"), "set_startup_type")
+        self.assertTrue(res.get("verification", {}).get("end_state_verified"))
+        self.assertTrue(res.get("authorization", {}).get("authorized"))
+        mock_run.assert_called_once()
+        self.assertEqual(run_calls[0][0], ["sc.exe", "config", "TestSvc", "start=", "auto"])
+        self.assertFalse(run_calls[0][1].get("shell", True))
+        self.assertEqual(run_calls[0][1].get("timeout"), 10)
+        self.assertEqual(
+            run_caps,
+            [{
+                "service_management": True,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            }],
+        )
+        mock_verify.assert_called_once_with("TestSvc", "set_startup_type", expected_startup_type="Automatic")
+        self.assertEqual(
+            verify_caps,
+            [{
+                "service_management": False,
+                "power_config": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+                "clipboard": False,
+            }],
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+
+        # Now test set_startup_type Manual
+        run_calls.clear()
+        run_caps.clear()
+        verify_calls.clear()
+        verify_caps.clear()
+
+        with patch("core.tools.subprocess.run", side_effect=_fake_subprocess_run) as mock_run, \
+             patch("core.tools.verifier.verify_service", side_effect=_fake_verify_service) as mock_verify:
+
+            res = tool_dispatcher.execute(
+                "manage_service",
+                {"service_name": "TestSvc", "operation": "set_startup_type", "startup_type": "Manual"},
+                user_prompt="Set TestSvc startup type to Manual",
+            )
+
+        self.assertTrue(res.get("success"), f"manage_service set_startup_type Manual should succeed: {res}")
+        mock_run.assert_called_once()
+        self.assertEqual(run_calls[0][0], ["sc.exe", "config", "TestSvc", "start=", "demand"])
+
 
 if __name__ == "__main__":
     unittest.main()
