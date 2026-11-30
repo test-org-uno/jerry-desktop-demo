@@ -1,0 +1,49 @@
+{
+  "gemma_4_31b": {
+    "label": "Gemma 4 31B (Gemini)",
+    "provider": "gemini",
+    "model": "gemma-4-31b-it",
+    "task_completed": "No",
+    "correct_tool_selection": "Yes",
+    "model_calls": 2,
+    "tool_calls": 1,
+    "tools_called": [
+      "launch_application"
+    ],
+    "prompt_tokens": 1913,
+    "candidates_tokens": 30,
+    "total_tokens": 1943,
+    "execution_time_seconds": 324.0,
+    "verification_passed": "Yes",
+    "url_verified": "Yes",
+    "heading_verified": "Yes",
+    "recovery_required": "Yes",
+    "errors": "Gemini API Error (503): {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.\",\n    \"status\": \"UNAVAILABLE\"\n  }\n}\n",
+    "assistant_response": "None",
+    "independent_evidence": "Verified browser navigation (URL: 'example.com'; Heading: 'Example Domain - Google Chrome - Paarth (Paarth Kantharia)'; Window: 'Example Domain - Google Chrome' (HWND 262878))"
+  },
+  "gpt_oss_120b": {
+    "label": "OpenAI GPT-OSS 120B (Groq)",
+    "provider": "groq",
+    "model": "openai/gpt-oss-120b",
+    "task_completed": "Yes",
+    "correct_tool_selection": "Yes",
+    "model_calls": 3,
+    "tool_calls": 2,
+    "tools_called": [
+      "launch_application",
+      "inspect_window_elements"
+    ],
+    "prompt_tokens": 6371,
+    "candidates_tokens": 455,
+    "total_tokens": 6826,
+    "execution_time_seconds": 12.75,
+    "verification_passed": "Yes",
+    "url_verified": "Yes",
+    "heading_verified": "Yes",
+    "recovery_required": "Yes",
+    "errors": "None",
+    "assistant_response": "The page was opened in Google Chrome, navigated to **https://example.com**, and the heading was read successfully.\n\n**Page heading:** `Example Domain`  \n\n**Verification:** The heading matches the expected text, confirming that the page loaded correctly.",
+    "independent_evidence": "Verified browser navigation (URL: 'example.com'; Heading: 'Example Domain - Google Chrome - Paarth (Paarth Kantharia)'; Window: 'Example Domain - Google Chrome' (HWND 262878))"
+  }
+}

@@ -1,0 +1,41 @@
+# Environment and Secrets
+.env
+.env.local
+.env.*
+*.env
+
+# Configuration with secrets
+jerry_config.json
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+
+# Test caches
+.pytest_cache/
+
+# Databases and local session storage
+*.db
+jerry_sessions.db
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Logs and temporary files
+*.log
+@AutomationLog.txt
+
+# IDE / Editor artifacts
+.vscode/
+.idea/
+
+# Local Claude settings
+.claude/settings.local.json
+
+# OS artifacts
+Thumbs.db
+.DS_Store
