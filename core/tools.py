@@ -1310,6 +1310,15 @@ class ToolDispatcher:
         lease_err = cls._require_execution_lease("launch_application", args)
         if lease_err:
             return lease_err
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "process_launched": False,
+                "error": "Missing or invalid execution lease for application launch capability",
+            }
         from core.verifier import extract_url_argument, _matches_app_window
 
         app_name = (args.get("app_name") or "").strip()
@@ -1385,7 +1394,8 @@ class ToolDispatcher:
             except Exception:
                 pass
 
-            res = shell.launch_app(app_name, args=args_str)
+            with dispatcher_capability_scope(lease, frozenset({"shell.launch_app"})):
+                res = shell.launch_app(app_name, args=args_str)
             process_launched = bool(res.get("success", False))
             res["process_launched"] = process_launched
 
@@ -1862,7 +1872,17 @@ class ToolDispatcher:
         """
         desired_state = "off" if action in ("off", "disable", "stop") else "on"
 
-        shell.launch_app(uri)
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "error": "Missing or invalid execution lease for Windows Settings launch capability",
+            }
+        with dispatcher_capability_scope(lease, frozenset({"shell.launch_app"})):
+            shell.launch_app(uri)
+
         settings_hwnd = None
         for _ in range(10):
             time.sleep(0.25)

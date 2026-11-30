@@ -478,6 +478,24 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
                 type(mock_ctrl).BoundingRectangle = property(lambda self, r=mock_rect: r)
 
                 observed_caps = {}
+                launch_caps = []
+                post_launch_caps = []
+
+                def _cap_snapshot():
+                    return {
+                        "shell_launch_app": require_capability("shell.launch_app").authorized,
+                        "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                        "mouse": require_capability("actions.mouse").authorized,
+                        "keyboard": require_capability("actions.keyboard").authorized,
+                    }
+
+                def _fake_launch_app(uri):
+                    launch_caps.append(_cap_snapshot())
+                    return {"success": True}
+
+                def _fake_find_settings_window_hwnd():
+                    post_launch_caps.append(_cap_snapshot())
+                    return 456
 
                 def _fake_click_at(x, y, target_hwnd=None, **kwargs):
                     observed_caps["uia_invoke"] = require_capability("actions.uia_invoke").authorized
@@ -503,9 +521,9 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
                         "desired_state": desired_state,
                     }
 
-                with patch("core.tools.shell.launch_app", return_value={"success": True}), \
+                with patch("core.tools.shell.launch_app", side_effect=_fake_launch_app) as mock_launch_app, \
                      patch("core.tools.time.sleep", return_value=None), \
-                     patch.object(ToolDispatcher, "_find_settings_window_hwnd", return_value=456), \
+                     patch.object(ToolDispatcher, "_find_settings_window_hwnd", side_effect=_fake_find_settings_window_hwnd), \
                      patch("core.tools.actions.activate_and_focus_window", return_value={"success": True}), \
                      patch("core.tools.actions.find_element", return_value=mock_ctrl), \
                      patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 456}), \
@@ -527,6 +545,25 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
                 mock_toggle.assert_called_once_with(mock_ctrl, desired_state="on", target_hwnd=456)
                 mock_click.assert_called_once_with(20, 25, target_hwnd=456)
                 self.assertEqual(observed_caps, {"uia_invoke": True, "mouse": True, "keyboard": False})
+                self.assertEqual(mock_launch_app.call_count, 1)
+                self.assertEqual(
+                    launch_caps,
+                    [{
+                        "shell_launch_app": True,
+                        "uia_invoke": True,
+                        "mouse": True,
+                        "keyboard": False,
+                    }],
+                )
+                self.assertEqual(
+                    post_launch_caps,
+                    [{
+                        "shell_launch_app": False,
+                        "uia_invoke": True,
+                        "mouse": True,
+                        "keyboard": False,
+                    }],
+                )
                 self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
                 self.assertFalse(require_capability("actions.uia_invoke").authorized)
                 self.assertFalse(require_capability("actions.mouse").authorized)
@@ -1725,6 +1762,140 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         # This is confirmed by the fact that _tool_run_powershell checks destructive commands
         # at line 1211-1227 before the capability scope at line 1239.
 
+
+    def test_direct_shell_launch_app_requires_its_own_capability(self):
+        """35. shell.launch_app rejects missing or unrelated capabilities before process creation."""
+        from core.shell import shell
+
+        with patch("core.shell.subprocess.Popen") as mock_popen:
+            res = shell.launch_app("notepad")
+            self.assertFalse(res.get("success"))
+            self.assertTrue(res.get("aborted"))
+            self.assertTrue(res.get("rejected_by_intent_guard"))
+            self.assertIn("shell.launch_app", res.get("error", "").lower())
+            mock_popen.assert_not_called()
+
+            lease = self._mint_and_consume_real_lease(
+                "press_hotkey",
+                {"keys": ["ctrl", "s"], "hwnd": 123},
+                "Press Ctrl+S",
+            )
+            try:
+                with dispatcher_capability_scope(lease, frozenset({"actions.keyboard"})):
+                    wrong_cap = shell.launch_app("notepad")
+                    self.assertFalse(wrong_cap.get("success"))
+                    self.assertTrue(wrong_cap.get("aborted"))
+                    self.assertIn("shell.launch_app", wrong_cap.get("error", "").lower())
+                    mock_popen.assert_not_called()
+            finally:
+                ToolDispatcher._clear_active_lease()
+
+    def test_launch_application_dispatcher_scopes_only_the_process_launch(self):
+        """36. Authorized app launch grants shell.launch_app only during shell.launch_app and clears it before verification."""
+        launch_caps = []
+        verify_caps = []
+
+        def _cap_snapshot():
+            return {
+                "shell_launch_app": require_capability("shell.launch_app").authorized,
+                "shell_run_powershell": require_capability("shell.run_powershell").authorized,
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+            }
+
+        def _fake_launch_app(app_name, args=""):
+            launch_caps.append(_cap_snapshot())
+            return {"success": True, "pid": 4321, "interactive": True}
+
+        def _fake_verify_app_launch(*args, **kwargs):
+            verify_caps.append(_cap_snapshot())
+            return {
+                "verified": True,
+                "is_new_instance": True,
+                "reused": False,
+                "pid": 4321,
+                "hwnd": 98765,
+                "title": "Untitled - Notepad",
+                "target": "Notepad",
+                "evidence": "Mocked Notepad launch verified",
+            }
+
+        tool_dispatcher._launched_instances.clear()
+        launch_args = {"app_name": "notepad"}
+
+        with patch("core.tools.shell.launch_app", side_effect=_fake_launch_app) as mock_launch, \
+             patch("core.tools.perception.list_visible_windows", return_value=[]), \
+             patch("core.tools.verifier.verify_app_launch", side_effect=_fake_verify_app_launch) as mock_verify, \
+             patch("core.tools.win32gui.IsWindow", return_value=True), \
+             patch("core.tools.actions.is_forbidden_input_target", return_value=False):
+
+            missing = tool_dispatcher.execute("launch_application", launch_args)
+            self.assertFalse(missing.get("success"))
+            self.assertTrue(missing.get("rejected_by_intent_guard"))
+
+            unauthorized = tool_dispatcher.execute(
+                "launch_application",
+                launch_args,
+                user_prompt="List the running processes",
+            )
+            self.assertFalse(unauthorized.get("success"))
+            self.assertTrue(unauthorized.get("rejected_by_intent_guard"))
+
+            direct = tool_dispatcher._tool_launch_application(launch_args)
+            self.assertFalse(direct.get("success"))
+            self.assertTrue(direct.get("rejected_by_intent_guard"))
+            mock_launch.assert_not_called()
+
+            authorized = tool_dispatcher.execute(
+                "launch_application",
+                launch_args,
+                user_prompt="Open Notepad",
+            )
+
+        self.assertTrue(authorized.get("success"), f"Authorized Notepad launch should verify: {authorized}")
+        self.assertTrue(authorized.get("verified"))
+        self.assertTrue(authorized.get("authorization", {}).get("authorized"))
+        mock_launch.assert_called_once_with("notepad", args="")
+        mock_verify.assert_called_once()
+        self.assertEqual(
+            launch_caps,
+            [{
+                "shell_launch_app": True,
+                "shell_run_powershell": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+            }],
+        )
+        self.assertEqual(
+            verify_caps,
+            [{
+                "shell_launch_app": False,
+                "shell_run_powershell": False,
+                "keyboard": False,
+                "mouse": False,
+                "uia_invoke": False,
+            }],
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("shell.launch_app").authorized)
+        tool_dispatcher.reset_session_state()
+
+    def test_toggle_windows_setting_requires_lease_before_launch(self):
+        """37. Direct Windows Settings toggle helper cannot launch a Settings URI without a consumed dispatcher lease."""
+        with patch("core.tools.shell.launch_app") as mock_launch:
+            res = ToolDispatcher._toggle_windows_setting(
+                "bluetooth",
+                "Bluetooth",
+                "ms-settings:bluetooth",
+                ["bluetooth"],
+                "on",
+            )
+        self.assertFalse(res.get("success"))
+        self.assertTrue(res.get("aborted"))
+        self.assertIn("execution lease", res.get("error", "").lower())
+        mock_launch.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()
