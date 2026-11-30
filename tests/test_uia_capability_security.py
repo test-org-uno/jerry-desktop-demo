@@ -796,6 +796,137 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
         self.assertFalse(require_capability("actions.mouse").authorized)
         self.assertFalse(require_capability("actions.uia_invoke").authorized)
 
+    def test_press_enter_after_propagates_keyboard_capability_through_press_key(self):
+        """23. press_enter_after=True propagates actions.keyboard through real actions.press_key on both UIA and SendInput paths, and direct press_key without capability is rejected before handoff."""
+        import threading
+
+        # 1. Direct actions.press_key without keyboard capability rejects before worker handoff or keybd_event
+        with patch("core.actions.run_on_interactive_desktop") as mock_handoff, \
+             patch("core.actions.user32.keybd_event") as mock_keybd_direct:
+            self.assertFalse(actions.press_key("enter", target_hwnd=123))
+            mock_handoff.assert_not_called()
+            mock_keybd_direct.assert_not_called()
+
+        # Even with uia_invoke and mouse capabilities (without keyboard), press_key rejects before handoff
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            {"element_name": "Submit", "hwnd": 123},
+            "Click Submit",
+        )
+        try:
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke", "actions.mouse"})):
+                with patch("core.actions.run_on_interactive_desktop") as mock_handoff2, \
+                     patch("core.actions.user32.keybd_event") as mock_keybd_direct2:
+                    self.assertFalse(actions.press_key("enter", target_hwnd=123))
+                    mock_handoff2.assert_not_called()
+                    mock_keybd_direct2.assert_not_called()
+        finally:
+            ToolDispatcher._clear_active_lease()
+
+        # 2. UIA ValuePattern followed by Enter via real actions.press_key
+        vp_mock = MagicMock(IsReadOnly=False, Value="hello world")
+        doc_ctrl = MagicMock(Name="Editor", ControlTypeName="DocumentControl")
+        doc_ctrl.Exists.return_value = True
+        doc_ctrl.GetValuePattern.return_value = vp_mock
+        edit_ctrl = MagicMock()
+        edit_ctrl.Exists.return_value = False
+        root_ctrl = MagicMock()
+        root_ctrl.DocumentControl.return_value = doc_ctrl
+        root_ctrl.EditControl.return_value = edit_ctrl
+
+        uia_enter_events = []
+        uia_enter_caps = []
+        uia_enter_threads = []
+
+        def _fake_uia_keybd_event(vk, scan, flags, extra):
+            uia_enter_events.append((vk, scan, flags, extra))
+            uia_enter_threads.append(threading.current_thread().name)
+            uia_enter_caps.append({
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+            })
+
+        with patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=123), \
+             patch("core.actions.win32gui.GetAncestor", side_effect=lambda h, _f: h), \
+             patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
+             patch("uiautomation.ControlFromHandle", return_value=root_ctrl), \
+             patch("core.actions.user32.keybd_event", side_effect=_fake_uia_keybd_event), \
+             patch("core.actions.time.sleep", return_value=None), \
+             patch("core.tools.verifier.verify_text_input", return_value={"verified": True, "target": "Text Input", "evidence": "ok"}):
+
+            res_uia = tool_dispatcher.execute(
+                "type_text",
+                {"text": "hello world", "press_enter_after": True, "hwnd": 123},
+                user_prompt="Type 'hello world' and press enter",
+            )
+
+        self.assertTrue(res_uia.get("success"), f"UIA type_text+enter should succeed: {res_uia}")
+        self.assertTrue(res_uia.get("enter_pressed"))
+        self.assertEqual(res_uia.get("method"), "uia_value_pattern")
+        self.assertEqual(uia_enter_events, [(0x0D, 0, 0, 0), (0x0D, 0, 2, 0)])
+        self.assertEqual(uia_enter_threads, ["_InteractiveDesktopWorker", "_InteractiveDesktopWorker"])
+        self.assertEqual(
+            uia_enter_caps,
+            [{"keyboard": True, "mouse": False, "uia_invoke": False}] * 2,
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("actions.keyboard").authorized)
+        self.assertFalse(require_capability("actions.mouse").authorized)
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
+        # 3. SendInput fallback followed by Enter via real actions.press_key
+        send_enter_events = []
+        send_enter_caps = []
+        send_enter_threads = []
+
+        def _fake_send_keybd_event(vk, scan, flags, extra):
+            send_enter_events.append((vk, scan, flags, extra))
+            send_enter_threads.append(threading.current_thread().name)
+            send_enter_caps.append({
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+            })
+
+        def _fake_send_input(count, inputs_ptr, size):
+            return count
+
+        with patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=123), \
+             patch("core.actions.win32gui.GetAncestor", side_effect=lambda h, _f: h), \
+             patch("uiautomation.ControlFromHandle", return_value=None), \
+             patch("core.actions.user32.SendInput", side_effect=_fake_send_input) as mock_send, \
+             patch("core.actions.user32.keybd_event", side_effect=_fake_send_keybd_event), \
+             patch("core.actions.time.sleep", return_value=None), \
+             patch("core.tools.verifier.verify_text_input", return_value={"verified": True, "target": "Text Input", "evidence": "ok"}):
+
+            res_send = tool_dispatcher.execute(
+                "type_text",
+                {"text": "abc", "press_enter_after": True, "hwnd": 123},
+                user_prompt="Type 'abc' and press enter",
+            )
+
+        self.assertTrue(res_send.get("success"), f"SendInput type_text+enter should succeed: {res_send}")
+        self.assertTrue(res_send.get("enter_pressed"))
+        self.assertEqual(res_send.get("method"), "send_input")
+        self.assertGreater(mock_send.call_count, 0)
+        self.assertEqual(send_enter_events, [(0x0D, 0, 0, 0), (0x0D, 0, 2, 0)])
+        self.assertEqual(send_enter_threads, ["_InteractiveDesktopWorker", "_InteractiveDesktopWorker"])
+        self.assertEqual(
+            send_enter_caps,
+            [{"keyboard": True, "mouse": False, "uia_invoke": False}] * 2,
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("actions.keyboard").authorized)
+        self.assertFalse(require_capability("actions.mouse").authorized)
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
 
 if __name__ == "__main__":
     unittest.main()
