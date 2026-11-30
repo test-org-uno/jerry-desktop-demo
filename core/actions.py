@@ -1115,6 +1115,15 @@ class WindowsActions:
         6. Verifies control contents after typing.
         7. Recovers safely if focus is lost.
         """
+        cap_err = cls._require_action_capability("actions.keyboard")
+        if cap_err:
+            return {
+                **cap_err,
+                "method": "none",
+                "typed_length": 0,
+                "enter_pressed": False,
+            }
+
         if threading.current_thread().name != "_InteractiveDesktopWorker":
             return run_on_interactive_desktop(cls.deliver_text_input, text, press_enter_after, target_hwnd)
 

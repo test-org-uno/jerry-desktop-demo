@@ -967,8 +967,20 @@ class ToolDispatcher:
         press_enter = args.get("press_enter_after", False)
         target_hwnd = args.get("hwnd") or cls.get_active_target_hwnd()
 
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "typed_length": 0,
+                "enter_pressed": False,
+                "error": "Missing or invalid execution lease for capability scope",
+            }
+
         # Closed-loop hybrid input delivery with strict target tracking and focus guarding
-        deliv = actions.deliver_text_input(text=text, press_enter_after=press_enter, target_hwnd=target_hwnd)
+        with dispatcher_capability_scope(lease, frozenset({"actions.keyboard"})):
+            deliv = actions.deliver_text_input(text=text, press_enter_after=press_enter, target_hwnd=target_hwnd)
 
         if not deliv.get("success"):
             return {

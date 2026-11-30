@@ -34,6 +34,7 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
 
     def tearDown(self):
         ToolDispatcher._clear_active_lease()
+        ToolDispatcher.reset_session_state()
 
     def _mint_and_consume_real_lease(self, tool_name: str, arguments: dict, user_prompt: str):
         """Authorizes, mints, and consumes a genuine ToolDispatcher execution lease without test bypass."""
@@ -635,6 +636,161 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
             observed_caps,
             [{"keyboard": True, "mouse": False, "uia_invoke": False}] * 4,
         )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("actions.keyboard").authorized)
+        self.assertFalse(require_capability("actions.mouse").authorized)
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
+    def test_direct_deliver_text_input_without_capability_rejected_before_handoff(self):
+        """21. Direct deliver_text_input without actions.keyboard is rejected before worker handoff, UIA, or SendInput."""
+        with patch("core.actions.run_on_interactive_desktop") as mock_handoff, \
+             patch("uiautomation.ControlFromHandle") as mock_ctrl_from_handle, \
+             patch.object(WindowsActions, "type_text") as mock_type_text:
+
+            res = actions.deliver_text_input("hello world", press_enter_after=False, target_hwnd=123)
+
+        self.assertFalse(res.get("success"))
+        self.assertTrue(res.get("aborted"))
+        self.assertFalse(res.get("verified"))
+        self.assertTrue(res.get("rejected_by_intent_guard"))
+        self.assertEqual(res.get("method"), "none")
+        self.assertEqual(res.get("typed_length"), 0)
+        self.assertFalse(res.get("enter_pressed"))
+        self.assertIn("missing internal capability", res.get("error", "").lower())
+        self.assertIn("actions.keyboard", res.get("error", "").lower())
+        mock_handoff.assert_not_called()
+        mock_ctrl_from_handle.assert_not_called()
+        mock_type_text.assert_not_called()
+
+        # Even with mouse and uia_invoke capabilities (without keyboard), deliver_text_input rejects before handoff
+        lease = self._mint_and_consume_real_lease(
+            "click_element_or_coords",
+            {"element_name": "Submit", "hwnd": 123},
+            "Click Submit",
+        )
+        try:
+            with dispatcher_capability_scope(lease, frozenset({"actions.uia_invoke", "actions.mouse"})):
+                with patch("core.actions.run_on_interactive_desktop") as mock_handoff2, \
+                     patch("uiautomation.ControlFromHandle") as mock_ctrl2, \
+                     patch.object(WindowsActions, "type_text") as mock_type_text2:
+                    res2 = actions.deliver_text_input("hello world", target_hwnd=123)
+                    self.assertFalse(res2.get("success"))
+                    self.assertTrue(res2.get("aborted"))
+                    self.assertEqual(res2.get("method"), "none")
+                    self.assertIn("actions.keyboard", res2.get("error", "").lower())
+                    mock_handoff2.assert_not_called()
+                    mock_ctrl2.assert_not_called()
+                    mock_type_text2.assert_not_called()
+        finally:
+            ToolDispatcher._clear_active_lease()
+
+    def test_type_text_dispatcher_grants_only_keyboard_and_clears_after_dispatch(self):
+        """22. Authorized ToolDispatcher.execute('type_text') grants only actions.keyboard to deliver_text_input, keeps verifier outside scope, and clears after dispatch."""
+        observed_caps = {}
+        verifier_caps = {}
+
+        vp_mock = MagicMock(IsReadOnly=False, Value="hello world")
+
+        def _fake_set_value(val):
+            observed_caps["uia_keyboard"] = require_capability("actions.keyboard").authorized
+            observed_caps["uia_mouse"] = require_capability("actions.mouse").authorized
+            observed_caps["uia_invoke"] = require_capability("actions.uia_invoke").authorized
+
+        vp_mock.SetValue.side_effect = _fake_set_value
+
+        doc_ctrl = MagicMock(Name="Editor", ControlTypeName="DocumentControl")
+        doc_ctrl.Exists.return_value = True
+        doc_ctrl.GetValuePattern.return_value = vp_mock
+
+        edit_ctrl = MagicMock()
+        edit_ctrl.Exists.return_value = False
+
+        root_ctrl = MagicMock()
+        root_ctrl.DocumentControl.return_value = doc_ctrl
+        root_ctrl.EditControl.return_value = edit_ctrl
+
+        def _fake_verify_text(expected_text="", prior_texts=None):
+            verifier_caps["keyboard"] = require_capability("actions.keyboard").authorized
+            verifier_caps["mouse"] = require_capability("actions.mouse").authorized
+            verifier_caps["uia_invoke"] = require_capability("actions.uia_invoke").authorized
+            return {
+                "verified": True,
+                "target": "Text Input",
+                "evidence": f"Verified {expected_text}",
+            }
+
+        with patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=123), \
+             patch("core.actions.win32gui.GetAncestor", side_effect=lambda h, _f: h), \
+             patch.object(WindowsActions, "verify_uia_element_ownership", return_value={"valid": True, "hwnd": 123}), \
+             patch("uiautomation.ControlFromHandle", return_value=root_ctrl), \
+             patch("core.actions.time.sleep", return_value=None), \
+             patch("core.tools.verifier.verify_text_input", side_effect=_fake_verify_text) as mock_verify:
+
+            # Missing/unauthorized authorization cannot dispatch type_text
+            res_missing = tool_dispatcher.execute("type_text", {"text": "hello world", "hwnd": 123})
+            self.assertFalse(res_missing.get("success"))
+            self.assertTrue(res_missing.get("rejected_by_intent_guard"))
+            vp_mock.SetValue.assert_not_called()
+
+            res_direct_handler = tool_dispatcher._tool_type_text({"text": "hello world", "hwnd": 123})
+            self.assertFalse(res_direct_handler.get("success"))
+            self.assertTrue(res_direct_handler.get("rejected_by_intent_guard"))
+            vp_mock.SetValue.assert_not_called()
+
+            # Authorized UIA ValuePattern path
+            res_uia = tool_dispatcher.execute(
+                "type_text",
+                {"text": "hello world", "hwnd": 123},
+                user_prompt="Type 'hello world'",
+            )
+
+        self.assertTrue(res_uia.get("success"), f"UIA type_text dispatch should succeed: {res_uia}")
+        self.assertTrue(res_uia.get("verified"))
+        self.assertEqual(res_uia.get("method"), "uia_value_pattern")
+        self.assertTrue(res_uia.get("authorization", {}).get("authorized"))
+        vp_mock.SetValue.assert_called_once_with("hello world")
+        mock_verify.assert_called_once()
+        self.assertEqual(observed_caps, {"uia_keyboard": True, "uia_mouse": False, "uia_invoke": False})
+        self.assertEqual(verifier_caps, {"keyboard": False, "mouse": False, "uia_invoke": False})
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("actions.keyboard").authorized)
+        self.assertFalse(require_capability("actions.mouse").authorized)
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
+        # SendInput fallback path (no UIA control) also receives restored keyboard capability on worker thread
+        send_caps = []
+
+        def _fake_send_input(count, inputs_ptr, size):
+            send_caps.append({
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+            })
+            return count
+
+        with patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=123), \
+             patch("core.actions.win32gui.GetAncestor", side_effect=lambda h, _f: h), \
+             patch("uiautomation.ControlFromHandle", return_value=None), \
+             patch("core.actions.user32.SendInput", side_effect=_fake_send_input) as mock_send, \
+             patch("core.actions.time.sleep", return_value=None), \
+             patch("core.tools.verifier.verify_text_input", side_effect=_fake_verify_text):
+
+            res_send = tool_dispatcher.execute(
+                "type_text",
+                {"text": "abc", "hwnd": 123},
+                user_prompt="Type 'abc'",
+            )
+
+        self.assertTrue(res_send.get("success"), f"SendInput fallback type_text dispatch should succeed: {res_send}")
+        self.assertEqual(res_send.get("method"), "send_input")
+        self.assertGreater(mock_send.call_count, 0)
+        self.assertTrue(all(c == {"keyboard": True, "mouse": False, "uia_invoke": False} for c in send_caps))
         self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
         self.assertFalse(require_capability("actions.keyboard").authorized)
         self.assertFalse(require_capability("actions.mouse").authorized)
