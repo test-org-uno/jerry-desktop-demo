@@ -575,6 +575,71 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
                 self.assertFalse(require_capability("actions.mouse").authorized)
                 self.assertFalse(require_capability("actions.uia_invoke").authorized)
 
+    def test_press_hotkey_dispatcher_grants_only_keyboard_and_rejects_unauthorized(self):
+        """20. Hotkey dispatch via ToolDispatcher.execute grants only actions.keyboard, clears after dispatch, and rejects missing/invalid authorization."""
+        observed_events = []
+        observed_caps = []
+
+        def _fake_keybd_event(vk, scan, flags, extra):
+            observed_events.append((vk, scan, flags, extra))
+            observed_caps.append({
+                "keyboard": require_capability("actions.keyboard").authorized,
+                "mouse": require_capability("actions.mouse").authorized,
+                "uia_invoke": require_capability("actions.uia_invoke").authorized,
+            })
+
+        with patch("core.tools.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.win32gui.IsWindow", return_value=True), \
+             patch("core.actions.is_forbidden_input_target", return_value=False), \
+             patch.object(WindowsActions, "activate_and_focus_window", return_value={"success": True}), \
+             patch("core.actions.user32.GetForegroundWindow", return_value=123), \
+             patch("core.actions.user32.keybd_event", side_effect=_fake_keybd_event) as mock_keybd, \
+             patch("core.actions.time.sleep", return_value=None):
+
+            # 1. Missing or unauthorized authorization cannot dispatch a hotkey
+            res_missing = tool_dispatcher.execute("press_hotkey", {"keys": ["ctrl", "s"], "hwnd": 123})
+            self.assertFalse(res_missing.get("success"))
+            self.assertTrue(res_missing.get("rejected_by_intent_guard"))
+
+            res_unauth = tool_dispatcher.execute(
+                "press_hotkey",
+                {"keys": ["ctrl", "s"], "hwnd": 123},
+                user_prompt="Read the screen state",
+            )
+            self.assertFalse(res_unauth.get("success"))
+            self.assertTrue(res_unauth.get("rejected_by_intent_guard"))
+
+            res_direct_handler = tool_dispatcher._tool_press_hotkey({"keys": ["ctrl", "s"], "hwnd": 123})
+            self.assertFalse(res_direct_handler.get("success"))
+            self.assertTrue(res_direct_handler.get("aborted"))
+
+            res_direct_action = actions.press_hotkey("ctrl", "s", target_hwnd=123)
+            self.assertFalse(res_direct_action.get("success"))
+            self.assertTrue(res_direct_action.get("aborted"))
+            self.assertIn("missing internal capability", res_direct_action.get("error", "").lower())
+
+            mock_keybd.assert_not_called()
+
+            # 2. Authorized ToolDispatcher.execute grants only actions.keyboard during dispatch
+            res_ok = tool_dispatcher.execute(
+                "press_hotkey",
+                {"keys": ["ctrl", "s"], "hwnd": 123},
+                user_prompt="Press Ctrl+S",
+            )
+
+        self.assertTrue(res_ok.get("success"), f"Authorized press_hotkey should succeed: {res_ok}")
+        self.assertTrue(res_ok.get("authorization", {}).get("authorized"))
+        # Ctrl (0x11) down, 'S' (0x53) down, 'S' up, Ctrl up
+        self.assertEqual(observed_events, [(0x11, 0, 0, 0), (0x53, 0, 0, 0), (0x53, 0, 2, 0), (0x11, 0, 2, 0)])
+        self.assertEqual(
+            observed_caps,
+            [{"keyboard": True, "mouse": False, "uia_invoke": False}] * 4,
+        )
+        self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+        self.assertFalse(require_capability("actions.keyboard").authorized)
+        self.assertFalse(require_capability("actions.mouse").authorized)
+        self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
 
 if __name__ == "__main__":
     unittest.main()

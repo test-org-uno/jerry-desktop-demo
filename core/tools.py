@@ -1012,7 +1012,11 @@ class ToolDispatcher:
         target_hwnd = args.get("hwnd") or cls.get_active_target_hwnd()
         if not keys:
             return {"success": False, "error": "No keys provided"}
-        res = actions.press_hotkey(*keys, target_hwnd=target_hwnd)
+        lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+        if not isinstance(lease, _ExecutionLease) or not lease.consumed:
+            return {"success": False, "aborted": True, "verified": False, "error": "Missing or invalid execution lease for capability scope"}
+        with dispatcher_capability_scope(lease, frozenset({"actions.keyboard"})):
+            res = actions.press_hotkey(*keys, target_hwnd=target_hwnd)
         if not res.get("success"):
             return {
                 "success": False,
