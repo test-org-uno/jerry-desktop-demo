@@ -1,7 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scripts.diagnose_windows_radios import (
     build_diagnostic_report,
@@ -101,14 +101,18 @@ class TestWindowsRadioDiagnostics(unittest.TestCase):
         self.assertIn("manifest", report["native_radio_control"]["explanation"])
 
     def test_non_windows_platform_is_reported_as_unsupported(self):
-        report = build_diagnostic_report(
-            {"status": "unsupported_platform"},
-            {"status": "unsupported_platform", "devices": []},
-            os_name="posix",
-            os_version="Linux test",
-        )
+        with patch(
+            "scripts.diagnose_windows_radios.platform.system",
+            return_value="Linux",
+        ):
+            report = build_diagnostic_report(
+                {"status": "unsupported_platform"},
+                {"status": "unsupported_platform", "devices": []},
+                os_name="posix",
+                os_version="Linux test",
+            )
 
-        self.assertEqual(report["platform"], "posix")
+        self.assertEqual(report["platform"], "Linux")
         self.assertEqual(
             report["native_radio_control"]["status"],
             "unsupported_platform",
