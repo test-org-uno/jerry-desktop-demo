@@ -1479,28 +1479,37 @@ class ToolDispatcher:
         import ctypes
         user32 = ctypes.windll.user32
 
+        def _dispatch_volume_keys(vk_code: int, count: int) -> Optional[Dict[str, Any]]:
+            lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)
+            if not isinstance(lease, _ExecutionLease):
+                return {"success": False, "aborted": True, "verified": False, "error": "Missing execution lease for capability scope"}
+            with dispatcher_capability_scope(lease, frozenset({"actions.keyboard"})):
+                for _ in range(count):
+                    user32.keybd_event(vk_code, 0, 0, 0)
+                    time.sleep(0.02)
+                    user32.keybd_event(vk_code, 0, 2, 0)
+            return None
+
         if setting == "volume_mute":
             if action not in ("mute", "unmute", "toggle"):
                 return {"success": False, "verified": False, "error": f"Unsupported action '{action}' for volume_mute"}
-            user32.keybd_event(0xAD, 0, 0, 0)
-            time.sleep(0.02)
-            user32.keybd_event(0xAD, 0, 2, 0)
+            lease_cap_err = _dispatch_volume_keys(0xAD, 1)
+            if lease_cap_err:
+                return lease_cap_err
             res = {"success": True, "action": action, "message": f"Dispatched volume mute media key (action={action})"}
         elif setting == "volume_up":
             if action != "increase":
                 return {"success": False, "verified": False, "error": f"Unsupported action '{action}' for volume_up (requires 'increase')"}
-            for _ in range(3):
-                user32.keybd_event(0xAF, 0, 0, 0)
-                time.sleep(0.02)
-                user32.keybd_event(0xAF, 0, 2, 0)
+            lease_cap_err = _dispatch_volume_keys(0xAF, 3)
+            if lease_cap_err:
+                return lease_cap_err
             res = {"success": True, "action": action, "message": "Dispatched volume-up media key"}
         elif setting == "volume_down":
             if action != "decrease":
                 return {"success": False, "verified": False, "error": f"Unsupported action '{action}' for volume_down (requires 'decrease')"}
-            for _ in range(3):
-                user32.keybd_event(0xAE, 0, 0, 0)
-                time.sleep(0.02)
-                user32.keybd_event(0xAE, 0, 2, 0)
+            lease_cap_err = _dispatch_volume_keys(0xAE, 3)
+            if lease_cap_err:
+                return lease_cap_err
             res = {"success": True, "action": action, "message": "Dispatched volume-down media key"}
         elif setting in ("bluetooth", "wifi"):
             lease: Optional[_ExecutionLease] = getattr(cls._auth_state, "active_lease", None)

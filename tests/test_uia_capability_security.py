@@ -531,6 +531,50 @@ class TestUIACapabilitySecurityBoundary(unittest.TestCase):
                 self.assertFalse(require_capability("actions.mouse").authorized)
                 self.assertFalse(require_capability("actions.keyboard").authorized)
 
+    def test_volume_controls_require_and_grant_only_keyboard_capability(self):
+        """19. Volume controls via ToolDispatcher.execute grant only actions.keyboard during keybd_event dispatch and clear after execution."""
+        cases = [
+            ("volume_mute", "mute", "Mute volume", 0xAD, 1),
+            ("volume_up", "increase", "Increase volume", 0xAF, 3),
+            ("volume_down", "decrease", "Decrease volume", 0xAE, 3),
+        ]
+
+        for setting, action, prompt, expected_vk, repeats in cases:
+            with self.subTest(setting=setting):
+                observed_events = []
+                observed_caps = []
+
+                def _fake_keybd_event(vk, scan, flags, extra):
+                    observed_events.append((vk, scan, flags, extra))
+                    observed_caps.append({
+                        "keyboard": require_capability("actions.keyboard").authorized,
+                        "mouse": require_capability("actions.mouse").authorized,
+                        "uia_invoke": require_capability("actions.uia_invoke").authorized,
+                    })
+
+                with patch("ctypes.windll.user32.keybd_event", side_effect=_fake_keybd_event) as mock_keybd, \
+                     patch("core.tools.time.sleep", return_value=None):
+
+                    res = tool_dispatcher.execute(
+                        "control_system_setting",
+                        {"setting": setting, "action": action},
+                        user_prompt=prompt,
+                    )
+
+                self.assertTrue(res.get("success"), f"{setting} dispatch should succeed: {res}")
+                self.assertTrue(res.get("authorization", {}).get("authorized"))
+                expected_events = [(expected_vk, 0, 0, 0), (expected_vk, 0, 2, 0)] * repeats
+                self.assertEqual(observed_events, expected_events)
+                self.assertEqual(mock_keybd.call_count, 2 * repeats)
+                self.assertEqual(
+                    observed_caps,
+                    [{"keyboard": True, "mouse": False, "uia_invoke": False}] * (2 * repeats),
+                )
+                self.assertIsNone(getattr(ToolDispatcher._auth_state, "active_lease", None))
+                self.assertFalse(require_capability("actions.keyboard").authorized)
+                self.assertFalse(require_capability("actions.mouse").authorized)
+                self.assertFalse(require_capability("actions.uia_invoke").authorized)
+
 
 if __name__ == "__main__":
     unittest.main()
